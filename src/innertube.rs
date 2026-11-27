@@ -365,9 +365,8 @@ pub fn comments(token: &str) -> Result<(Vec<Comment>, Option<String>)> {
 }
 
 /// YouTube's built-in destination pages, used for the signed-out home feed.
-pub const DESTINATIONS: [(&str, &str); 5] = [
+pub const DESTINATIONS: [(&str, &str); 4] = [
     ("Live", "UC4R8DWoMoI7CAwX8_LjQHig"),
-    ("Gaming", "UCOpNcN46UbXVtpKMrmU4Abg"),
     ("Music", "UC-9-kyTW8ZkZNDHQJ6FgpwQ"),
     ("Sports", "UCEgdi0XIXXZ-qJOFPf4JSKw"),
     ("News", "UCYfdidRxbB8Qhf0Nx7ioOYw"),

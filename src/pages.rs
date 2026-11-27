@@ -205,9 +205,13 @@ fn loading_line(ui: &mut egui::Ui, loading: bool, error: &Option<String>, pal: &
             ui.add(egui::Spinner::new().color(pal.accent));
             ui.label(RichText::new("Loading…").color(pal.muted));
         });
-    }
-    if let Some(e) = error {
-        ui.colored_label(pal.danger, e);
+    } else if let Some(e) = error {
+        ui.horizontal(|ui| {
+            ui.colored_label(pal.danger, e);
+            if ui.button("Try again").clicked() {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("retry"), true));
+            }
+        });
     }
 }
 
@@ -262,7 +266,7 @@ impl WatchwellApp {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     let playing = self.player.as_ref().map(|p| p.has_media()).unwrap_or(false);
                     let mut items: Vec<(Page, &str, Icon)> = vec![
-                        (Page::Home, "Home", Icon::Play),
+                        (Page::Home, "Home", Icon::Home),
                         (Page::Live, "Live", Icon::Live),
                         (Page::Subscriptions, "Subscriptions", Icon::Subs),
                     ];
@@ -355,6 +359,9 @@ impl WatchwellApp {
 
     pub(crate) fn library_page(&mut self, ui: &mut egui::Ui) {
         let pal = theme::palette(theme::is_dark(ui.ctx()), self.settings.accent);
+        if ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("retry"))).unwrap_or(false) {
+            self.browse.clear_errors();
+        }
         // Kick off loads for the visible page.
         match self.page.clone() {
             Page::Home => self.browse.load_home(false),

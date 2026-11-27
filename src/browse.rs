@@ -87,7 +87,7 @@ impl Browse {
     /// Signed-out home: YouTube's own home feed if it returns anything, otherwise
     /// "Live now" plus top shelves from the Gaming/Music/Sports/News destinations.
     pub fn load_home(&mut self, force: bool) {
-        if self.home.loading || (self.home.data.is_some() && !force) {
+        if self.home.loading || ((self.home.data.is_some() || self.home.error.is_some()) && !force) {
             return;
         }
         self.home.loading = true;
@@ -124,7 +124,7 @@ impl Browse {
     /// A destination page such as "Live" (all shelves).
     pub fn load_topic(&mut self, name: &str) {
         let e = self.topics.entry(name.to_string()).or_default();
-        if e.loading || e.data.is_some() {
+        if e.loading || e.data.is_some() || e.error.is_some() {
             return;
         }
         e.loading = true;
@@ -194,7 +194,7 @@ impl Browse {
     pub fn load_channel(&mut self, id: &str, tab: &str) {
         let key = (id.to_string(), tab.to_string());
         let e = self.channels.entry(key).or_default();
-        if e.loading || e.data.is_some() {
+        if e.loading || e.data.is_some() || e.error.is_some() {
             return;
         }
         e.loading = true;
@@ -203,6 +203,13 @@ impl Browse {
             let r = youtube::channel_tab(&id, &tab).map_err(|e| e.to_string());
             Msg::Channel(id, tab, r)
         });
+    }
+
+    /// Forget failed loads so the next visit retries them.
+    pub fn clear_errors(&mut self) {
+        self.home.error = None;
+        self.topics.retain(|_, v| v.error.is_none());
+        self.channels.retain(|_, v| v.error.is_none());
     }
 
     pub fn update(&mut self) {
