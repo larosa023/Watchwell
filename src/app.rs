@@ -175,6 +175,7 @@ impl WatchwellApp {
         self.link_error = None;
         match extract::normalize_input(&self.link) {
             Some(url) => {
+                self.link.clear();
                 self.page = Page::Watch;
                 self.watching = None;
                 self.show_desc = false;
@@ -268,7 +269,9 @@ impl WatchwellApp {
             }
             let _ = tx.send(UpdMsg::Checked(crate::updater::check().map_err(|e| e.to_string())));
             if background {
-                // Keep yt-dlp current; YouTube changes break old versions.
+                // Keep yt-dlp current; YouTube changes break old versions. Done later so it
+                // never competes with the first video's startup.
+                std::thread::sleep(std::time::Duration::from_secs(120));
                 if let Ok(s) = crate::updater::update_ytdlp() {
                     let _ = tx.send(UpdMsg::YtDlp(s));
                 }
@@ -452,17 +455,12 @@ impl WatchwellApp {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.link)
                             .id(egui::Id::unique("link-field"))
-                            .hint_text("Search YouTube or paste a link  (Ctrl+L)")
+                            .hint_text("Search")
                             .desired_width(field_w)
                             .margin(egui::Margin::symmetric(10, 7)),
                     );
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    let is_link = extract::normalize_input(&self.link).is_some();
-                    let play = if is_link {
-                        icons::pill(ui, Icon::Play, "Play", pal.accent, pal.on_accent)
-                    } else {
-                        icons::pill(ui, Icon::Search, "Search", pal.accent, pal.on_accent)
-                    };
+                    let play = icons::pill(ui, Icon::Search, "Search", pal.accent, pal.on_accent);
                     if enter || play.clicked() {
                         self.play_link();
                     }
@@ -497,6 +495,10 @@ impl WatchwellApp {
         let rect = ui.max_rect();
         let resp = ui.interact(rect, egui::Id::unique("video"), Sense::click());
         ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::BLACK);
+        let live_card = self.watching.as_ref().map(|w| w.live).unwrap_or(false);
+        let poster = self
+            .current_video_id()
+            .map(|id| format!("https://i.ytimg.com/vi/{id}/{}", if live_card { "hqdefault_live.jpg" } else { "hq720.jpg" }));
 
         let player = match &mut self.player {
             Ok(p) => p,
@@ -513,6 +515,18 @@ impl WatchwellApp {
         // Always drive the mpv renderer (it draws black when idle). Rendering before the
         // first video frame arrives keeps libmpv's frame hand-off in a known-good state.
         ui.painter().add(player.paint_callback(rect));
+        // Until the first frame arrives, show the video's thumbnail (like YouTube) instead of black.
+        if !player.has_frame() && matches!(player.status, Status::Resolving | Status::Buffering) {
+            if let Some(url) = &poster {
+                let h = rect.height().min(rect.width() * 9.0 / 16.0);
+                let r = Rect::from_center_size(rect.center(), Vec2::new(h * 16.0 / 9.0, h));
+                let img = egui::Image::new(url.clone()).fit_to_exact_size(r.size()).maintain_aspect_ratio(false);
+                if let Ok(egui::load::TexturePoll::Ready { .. }) = img.load_for_size(ui.ctx(), r.size()) {
+                    img.paint_at(ui, r);
+                    ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(110));
+                }
+            }
+        }
 
         // Pointer activity drives control auto-hide.
         let pos = ui.input(|i| i.pointer.hover_pos());
@@ -554,9 +568,9 @@ impl WatchwellApp {
                 return;
             }
             Status::Resolving => {
-                center_card(ui, rect, |ui| {
-                    ui.add(egui::Spinner::new().size(36.0).color(pal.accent));
-                    ui.label(RichText::new("Finding streams…").color(Color32::WHITE));
+                let r = Rect::from_center_size(rect.center(), Vec2::splat(56.0));
+                crate::theme::place(ui, UiBuilder::new().max_rect(r), |ui| {
+                    ui.add(egui::Spinner::new().size(48.0).color(Color32::WHITE));
                 });
             }
             Status::Error(e) => {

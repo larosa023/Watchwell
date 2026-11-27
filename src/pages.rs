@@ -128,6 +128,7 @@ pub fn video_grid(ui: &mut egui::Ui, cards: &[VideoCard], pal: &Palette) -> Opti
                 paint_thumb(ui, &c.thumb(), thumb, 12);
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    crate::fastpath::prefetch(&c.id);
                 }
                 badge(ui, thumb, c, pal);
                 let text_rect = Rect::from_min_max(thumb.left_bottom() + Vec2::new(2.0, 9.0), rect.right_bottom());
@@ -166,6 +167,7 @@ pub fn video_list(ui: &mut egui::Ui, cards: &[VideoCard], pal: &Palette, thumb_w
         if resp.hovered() {
             ui.painter().rect_filled(rect.expand(3.0), CornerRadius::same(10), pal.surface2.gamma_multiply(0.6));
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            crate::fastpath::prefetch(&c.id);
         }
         let thumb = Rect::from_min_size(rect.min + Vec2::new(0.0, 4.0), Vec2::new(thumb_w, th));
         ui.painter().rect_filled(thumb, CornerRadius::same(8), pal.surface2);
@@ -247,7 +249,6 @@ impl WatchwellApp {
     }
 
     pub(crate) fn play_card(&mut self, c: VideoCard) {
-        self.link = c.url();
         self.watching = Some(c.clone());
         self.show_desc = false;
         self.page = Page::Watch;

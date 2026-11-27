@@ -10,6 +10,7 @@ mod auth;
 mod net;
 mod youtube;
 mod extract;
+mod fastpath;
 mod icons;
 mod metrics;
 mod mpv;
@@ -118,12 +119,31 @@ fn probe() {
         Some(Err(e)) => out("live_chat", serde_json::json!({"error": e.to_string()})),
         None => out("live_chat", serde_json::json!({"error": "no live video found"})),
     }
+    for id in ["aqz-KE-bpKQ".to_string(), live_id.clone().unwrap_or_default()] {
+        if id.is_empty() {
+            continue;
+        }
+        match fastpath::resolve(&id) {
+            Ok(f) => {
+                let sel = f.info.select(None, 1080);
+                // Check the stream URL actually serves bytes (not 403).
+                let check = sel.as_ref().ok().map(|s| {
+                    net::agent().get(&s.video.url).header("User-Agent", fastpath::USER_AGENT).header("Range", "bytes=0-1023").call()
+                        .map(|r| r.status().as_u16()).map_err(|e| e.to_string())
+                });
+                out("fastpath", serde_json::json!({"id": id, "live": f.info.live(), "formats": f.info.formats.len(), "took_ms": f.took.as_millis() as u64,
+                    "title": f.info.title, "selected": sel.as_ref().map(|s| format!("{} {} {:?} + {:?}", s.video.format_id, s.video.protocol, s.video.height, s.audio.as_ref().map(|a| a.format_id.clone()))).map_err(|e| e.to_string()),
+                    "url_check": format!("{check:?}")}))
+            }
+            Err(e) => out("fastpath", serde_json::json!({"id": id, "error": e.to_string()})),
+        }
+    }
     // yt-dlp format listings (CI IPs are often bot-checked; informational).
     for u in ["https://www.youtube.com/watch?v=aqz-KE-bpKQ".to_string(), live_id.map(|i| format!("https://www.youtube.com/watch?v={i}")).unwrap_or_default()] {
         if u.is_empty() {
             continue;
         }
-        match extract::extract(&u, None) {
+        match extract::extract(&u, None, false) {
             Ok(ex) => {
                 let sel = ex.info.select(None, 1080);
                 out("yt-dlp", serde_json::json!({"url": u, "live": ex.info.live(), "formats": ex.info.formats.len(), "warnings": ex.warnings,

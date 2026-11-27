@@ -300,6 +300,8 @@ pub struct Extracted {
     pub info: VideoInfo,
     pub took: Duration,
     pub warnings: Vec<String>,
+    /// "direct", "fast" (YouTube player API) or "yt-dlp".
+    pub source: &'static str,
 }
 
 /// Non-YouTube inputs (local files, direct stream URLs, mpv `av://` sources) skip yt-dlp.
@@ -329,9 +331,21 @@ fn direct_info(url: &str) -> Option<VideoInfo> {
     })
 }
 
-pub fn extract(url: &str, cookies_browser: Option<&str>) -> Result<Extracted> {
+pub fn extract(url: &str, cookies_browser: Option<&str>, allow_fast: bool) -> Result<Extracted> {
     if let Some(info) = direct_info(url) {
-        return Ok(Extracted { info, took: Duration::ZERO, warnings: vec![] });
+        return Ok(Extracted { info, took: Duration::ZERO, warnings: vec![], source: "direct" });
+    }
+    // Fast path: one request to YouTube's player API (~0.3 s) instead of yt-dlp (several seconds).
+    if allow_fast && cookies_browser.is_none() {
+        if let Some(id) = video_id_from_url(url) {
+            match crate::fastpath::resolve(&id) {
+                Ok(f) => {
+                    log::info!("fast path: {} formats for {id} in {:?}", f.info.formats.len(), f.took);
+                    return Ok(Extracted { info: f.info, took: f.took, warnings: vec![], source: "fast" });
+                }
+                Err(e) => log::warn!("fast path unavailable for {id}: {e:#}; using yt-dlp"),
+            }
+        }
     }
     let ytdlp = ytdlp_path().ok_or_else(|| anyhow!("yt-dlp was not found next to Watchwell or on PATH."))?;
     let t0 = Instant::now();
@@ -374,7 +388,7 @@ pub fn extract(url: &str, cookies_browser: Option<&str>) -> Result<Extracted> {
             .collect::<Vec<_>>()
             .join(" ")
     );
-    Ok(Extracted { info, took: t0.elapsed(), warnings })
+    Ok(Extracted { info, took: t0.elapsed(), warnings, source: "yt-dlp" })
 }
 
 #[cfg(test)]

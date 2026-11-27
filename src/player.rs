@@ -226,6 +226,12 @@ struct Pending {
     retry: u32,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Resolver {
+    Auto,
+    YtDlp,
+}
+
 pub struct Player {
     mpv: Arc<Mpv>,
     pub video: Arc<Mutex<GlVideo>>,
@@ -255,6 +261,9 @@ pub struct Player {
     pub last_error_log: Vec<String>,
     /// Whether we already retried this item through mpv's own yt-dlp integration.
     fallback_tried: bool,
+    resolver: Resolver,
+    /// Which resolver produced the current streams ("fast", "yt-dlp", ...).
+    pub source: &'static str,
     /// True when the current item is playing via mpv's yt-dlp hook.
     pub via_hook: bool,
     pub extract_warnings: Vec<String>,
@@ -366,6 +375,8 @@ impl Player {
             retries: 0,
             last_error_log: vec![],
             fallback_tried: false,
+            resolver: Resolver::Auto,
+            source: "",
             via_hook: false,
             extract_warnings: vec![],
         })
@@ -385,11 +396,13 @@ impl Player {
 
     /// Start playing a URL (resolves streams on a background thread).
     pub fn open(&mut self, url: &str, want: Option<Quality>, start: Option<f64>, prefs: &PlaybackPrefs) {
+        self.resolver = Resolver::Auto;
         self.open_inner(url, want, start, prefs, 0);
     }
 
     fn open_inner(&mut self, url: &str, want: Option<Quality>, start: Option<f64>, prefs: &PlaybackPrefs, retry: u32) {
         let cookies = prefs.cookies_browser.clone();
+        let allow_fast = self.resolver == Resolver::Auto;
         self.finish_report("replaced");
         self.mpv.command(&["stop"]).ok();
         self.req_counter += 1;
@@ -414,7 +427,7 @@ impl Player {
         let ctx = self.egui_ctx.clone();
         let url = url.to_string();
         std::thread::spawn(move || {
-            let result = extract::extract(&url, cookies.as_deref()).map_err(|e| e.to_string()).map(|ex| {
+            let result = extract::extract(&url, cookies.as_deref(), allow_fast).map_err(|e| e.to_string()).map(|ex| {
                 // For live HLS, read the segment duration so "seconds behind live" maps to segments.
                 let td = if ex.info.live() {
                     ex.info.select(None, 1080).ok().and_then(|s| target_duration(&s.video.url))
@@ -644,6 +657,7 @@ impl Player {
                 Ok((ex, td)) => {
                     self.stats.extract_ms = ex.took.as_millis() as u64;
                     self.extract_warnings = ex.warnings.clone();
+                    self.source = ex.source;
                     let (want, start) = p.as_ref().map(|p| (p.want, p.start)).unwrap_or((None, None));
                     self.start_playback(ex.info, want, start, td, prefs);
                 }
@@ -684,6 +698,16 @@ impl Player {
                             if let Some(url) = self.url.clone() {
                                 let q = self.selection.as_ref().map(|s| s.quality);
                                 self.open_inner(&url, q, None, prefs, r);
+                            }
+                        } else if reason == mpv::END_FILE_ERROR && !self.first_frame && self.source == "fast" {
+                            // Fast-path URLs rejected: resolve again with yt-dlp.
+                            log::warn!("fast-path stream failed ({:?}); re-resolving with yt-dlp", error);
+                            self.resolver = Resolver::YtDlp;
+                            if let Some(url) = self.url.clone() {
+                                let q = self.selection.as_ref().map(|s| s.quality);
+                                let keep = self.requested_at;
+                                self.open_inner(&url, q, None, prefs, 1);
+                                self.requested_at = keep;
                             }
                         } else if reason == mpv::END_FILE_ERROR && !self.first_frame && !self.fallback_tried && self.play_via_hook(self.selection.clone(), prefs) {
                             log::warn!("direct stream failed ({:?}); retrying through mpv's yt-dlp path", error);
