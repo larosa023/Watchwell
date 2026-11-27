@@ -1,6 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod auth;
+mod net;
+mod youtube;
 mod extract;
 mod icons;
 mod metrics;
@@ -30,9 +33,61 @@ fn icon() -> eframe::egui::IconData {
     eframe::egui::IconData { rgba, width: n as u32, height: n as u32 }
 }
 
-fn main() -> eframe::Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,watchwell=info")).init();
-    let url = std::env::args().nth(1);
+pub struct SelfTest {
+    pub url: String,
+    pub seconds: f64,
+    pub report: Option<std::path::PathBuf>,
+}
+
+pub static SELFTEST_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn init_logging() {
+    let mut b = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,watchwell=info"));
+    // Release builds on Windows have no console: log to a file in the data folder.
+    if cfg!(all(windows, not(debug_assertions))) || std::env::var_os("WATCHWELL_LOGFILE").is_some() {
+        let path = metrics::data_dir().join("watchwell.log");
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() > 5_000_000 {
+                let _ = std::fs::rename(&path, path.with_extension("old.log"));
+            }
+        }
+        if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            b.target(env_logger::Target::Pipe(Box::new(f)));
+        }
+    }
+    b.init();
+}
+
+fn main() {
+    init_logging();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut url = None;
+    let mut selftest = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--selftest" => {
+                selftest = Some(SelfTest { url: args.get(i + 1).cloned().unwrap_or_default(), seconds: 10.0, report: None });
+                i += 1;
+            }
+            "--seconds" => {
+                if let (Some(t), Some(v)) = (selftest.as_mut(), args.get(i + 1)) {
+                    t.seconds = v.parse().unwrap_or(10.0);
+                }
+                i += 1;
+            }
+            "--report" => {
+                if let (Some(t), Some(v)) = (selftest.as_mut(), args.get(i + 1)) {
+                    t.report = Some(v.into());
+                }
+                i += 1;
+            }
+            a => url = Some(a.to_string()),
+        }
+        i += 1;
+    }
+    log::info!("Watchwell {} starting", env!("CARGO_PKG_VERSION"));
+    let is_test = selftest.is_some();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Watchwell")
@@ -41,7 +96,20 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([640.0, 420.0])
             .with_icon(icon()),
         renderer: eframe::Renderer::Glow,
+        persist_window: !is_test,
         ..Default::default()
     };
-    eframe::run_native("Watchwell", options, Box::new(move |cc| Ok(Box::new(app::WatchwellApp::new(cc, url)))))
+    let r = eframe::run_native(
+        "Watchwell",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::WatchwellApp::new(cc, url, selftest)))),
+    );
+    if let Err(e) = &r {
+        log::error!("fatal: {e}");
+        eprintln!("fatal: {e}");
+        std::process::exit(2);
+    }
+    if is_test {
+        std::process::exit(if SELFTEST_OK.load(std::sync::atomic::Ordering::SeqCst) { 0 } else { 1 });
+    }
 }

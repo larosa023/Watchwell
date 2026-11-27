@@ -52,11 +52,22 @@ pub struct WatchwellApp {
     seek_drag: Option<f64>,
     applied_theme: Option<(ThemeMode, [u8; 3])>,
     recorded_recent_for: Option<String>,
+    selftest: Option<crate::SelfTest>,
+    is_test: bool,
+    started: Instant,
 }
 
 impl WatchwellApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial_url: Option<String>) -> Self {
-        let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, "settings")).unwrap_or_default();
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_url: Option<String>, selftest: Option<crate::SelfTest>) -> Self {
+        let mut settings: Settings = if selftest.is_some() {
+            Settings::default()
+        } else {
+            cc.storage.and_then(|s| eframe::get_value(s, "settings")).unwrap_or_default()
+        };
+        if selftest.is_some() {
+            settings.show_stats = true;
+        }
+        let initial_url = selftest.as_ref().map(|t| t.url.clone()).or(initial_url);
         theme::apply(&cc.egui_ctx, settings.theme, settings.accent);
         let player = Player::new(cc, &settings.playback).map_err(|e| format!("{e:#}"));
         if let Err(e) = &player {
@@ -74,6 +85,9 @@ impl WatchwellApp {
             last_pointer_pos: None,
             seek_drag: None,
             recorded_recent_for: None,
+            is_test: selftest.is_some(),
+            selftest,
+            started: Instant::now(),
         };
         if let Some(u) = initial_url {
             app.link = u;
@@ -149,6 +163,59 @@ impl WatchwellApp {
         if m {
             pb.muted = !pb.muted;
             p.set_muted(pb.muted);
+        }
+    }
+
+    fn run_selftest(&mut self, ctx: &egui::Context) {
+        let Some(t) = &self.selftest else { return };
+        let elapsed = self.started.elapsed().as_secs_f64();
+        let (done, ok, summary) = match &self.player {
+            Err(e) => (true, false, serde_json::json!({ "error": e })),
+            Ok(p) => {
+                let frames = p.frames_painted();
+                let s = &p.stats;
+                let summary = serde_json::json!({
+                    "url": t.url,
+                    "status": format!("{:?}", p.status),
+                    "live": p.is_live(),
+                    "quality": p.selection.as_ref().map(|s| s.quality.to_string()),
+                    "resolve_ms": s.extract_ms,
+                    "startup_ms": s.first_frame_ms,
+                    "played_s": p.played_secs(),
+                    "frames_painted": frames,
+                    "hwdec": s.hwdec,
+                    "codec": s.video_codec,
+                    "size": [s.width, s.height],
+                    "fps": s.fps,
+                    "buffer_s": s.buffer_s,
+                    "stalls": s.stalls,
+                    "stalled_s": s.stalled_s,
+                    "dropped": s.dropped,
+                    "decoder_dropped": s.decoder_dropped,
+                    "working_set_mb": s.working_set as f64 / 1048576.0,
+                    "private_mb": s.private_bytes as f64 / 1048576.0,
+                    "elapsed_s": elapsed,
+                });
+                let failed = matches!(p.status, Status::Error(_));
+                let passed = p.has_frame() && frames > 10 && p.played_secs() >= t.seconds;
+                (passed || failed || elapsed > t.seconds + 90.0, passed, summary)
+            }
+        };
+        if done {
+            let text = serde_json::to_string_pretty(&summary).unwrap_or_default();
+            log::info!("selftest {}: {text}", if ok { "PASSED" } else { "FAILED" });
+            println!("{text}");
+            if let Some(path) = &t.report {
+                let _ = std::fs::write(path, &text);
+            }
+            crate::SELFTEST_OK.store(ok, std::sync::atomic::Ordering::SeqCst);
+            self.selftest = None;
+            if let Ok(p) = &mut self.player {
+                p.stop();
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
 
@@ -600,6 +667,7 @@ impl eframe::App for WatchwellApp {
             p.update(&self.settings.playback);
         }
         self.handle_keys(&ctx);
+        self.run_selftest(&ctx);
         if let Ok(p) = &self.player {
             let title = match &p.info {
                 Some(i) if p.has_media() => format!("{} — Watchwell", i.title),
@@ -619,6 +687,9 @@ impl eframe::App for WatchwellApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if self.is_test {
+            return;
+        }
         eframe::set_value(storage, "settings", &self.settings);
     }
 

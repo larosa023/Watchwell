@@ -100,7 +100,7 @@ impl VideoInfo {
             .candidates()
             .iter()
             .filter_map(|f| {
-                let h = f.height?;
+                let h = f.height.filter(|h| *h > 0)?;
                 Some(Quality { height: h, fps: f.fps.unwrap_or(30.0).round() as u32 })
             })
             .collect();
@@ -230,7 +230,7 @@ pub fn normalize_input(s: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    if s.starts_with("http://") || s.starts_with("https://") {
+    if s.starts_with("http://") || s.starts_with("https://") || s.starts_with("av://") || std::path::Path::new(s).exists() {
         return Some(s.to_string());
     }
     if s.contains("youtube.com") || s.contains("youtu.be") {
@@ -250,7 +250,37 @@ pub struct Extracted {
     pub took: Duration,
 }
 
+/// Non-YouTube inputs (local files, direct stream URLs, mpv `av://` sources) skip yt-dlp.
+fn direct_info(url: &str) -> Option<VideoInfo> {
+    let is_yt = url.contains("youtube.com") || url.contains("youtu.be");
+    let direct = url.starts_with("av://")
+        || std::path::Path::new(url).exists()
+        || (!is_yt && [".m3u8", ".mp4", ".mkv", ".webm", ".ts"].iter().any(|e| url.split('?').next().unwrap_or("").ends_with(e)));
+    if !direct {
+        return None;
+    }
+    let live = url.contains(".m3u8") || url.contains("live");
+    Some(VideoInfo {
+        id: url.into(),
+        title: url.rsplit('/').next().unwrap_or(url).into(),
+        is_live: Some(live),
+        formats: vec![Format {
+            format_id: "direct".into(),
+            url: url.into(),
+            protocol: if url.contains(".m3u8") { "m3u8_native".into() } else { "https".into() },
+            vcodec: Some("unknown".into()),
+            acodec: Some("unknown".into()),
+            height: Some(0),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+}
+
 pub fn extract(url: &str, cookies_browser: Option<&str>) -> Result<Extracted> {
+    if let Some(info) = direct_info(url) {
+        return Ok(Extracted { info, took: Duration::ZERO });
+    }
     let ytdlp = ytdlp_path().ok_or_else(|| anyhow!("yt-dlp was not found next to Watchwell or on PATH."))?;
     let t0 = Instant::now();
     let mut cmd = hidden_command(&ytdlp);

@@ -101,6 +101,7 @@ pub struct GlVideo {
     fbo: Option<glow::Framebuffer>,
     tex: Option<glow::Texture>,
     size: (i32, i32),
+    pub frames: u64,
 }
 
 impl GlVideo {
@@ -169,6 +170,7 @@ impl GlVideo {
             gl.bind_framebuffer(glow::FRAMEBUFFER, std::num::NonZeroU32::new(prev).map(glow::NativeFramebuffer));
         }
         rc.report_swap();
+        self.frames += 1;
     }
 
     pub fn destroy(&mut self, gl: &glow::Context) {
@@ -278,7 +280,7 @@ impl Player {
         let (tx, rx) = channel();
         Ok(Player {
             mpv: Arc::new(mpv),
-            video: Arc::new(Mutex::new(GlVideo { rc: Some(rc), fbo: None, tex: None, size: (0, 0) })),
+            video: Arc::new(Mutex::new(GlVideo { rc: Some(rc), fbo: None, tex: None, size: (0, 0), frames: 0 })),
             status: Status::Idle,
             info: None,
             selection: None,
@@ -473,6 +475,12 @@ impl Player {
     }
     pub fn has_media(&self) -> bool {
         !matches!(self.status, Status::Idle | Status::Resolving | Status::Error(_))
+    }
+    pub fn played_secs(&self) -> f64 {
+        self.play_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0)
+    }
+    pub fn frames_painted(&self) -> u64 {
+        self.video.lock().map(|v| v.frames).unwrap_or(0)
     }
     pub fn has_frame(&self) -> bool {
         self.first_frame
