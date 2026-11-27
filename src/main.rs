@@ -12,6 +12,7 @@ mod metrics;
 mod mpv;
 mod player;
 mod theme;
+mod updater;
 
 fn icon() -> eframe::egui::IconData {
     // Rounded mint square with a play glyph, drawn procedurally.

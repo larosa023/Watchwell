@@ -53,6 +53,16 @@ fn compact(n: u64) -> String {
     }
 }
 
+/// Paint a thumbnail; on load failure keep the neutral placeholder instead of an error glyph.
+fn paint_thumb(ui: &mut egui::Ui, url: &str, r: Rect) {
+    let img = egui::Image::new(url.to_string()).corner_radius(CornerRadius::same(10)).fit_to_exact_size(r.size());
+    match img.load_for_size(ui.ctx(), r.size()) {
+        Ok(egui::load::TexturePoll::Ready { .. }) => img.paint_at(ui, r),
+        Ok(egui::load::TexturePoll::Pending { .. }) => {}
+        Err(_) => {}
+    }
+}
+
 /// Responsive thumbnail grid. Returns the clicked card.
 pub fn video_grid(ui: &mut egui::Ui, cards: &[VideoCard], pal: &Palette) -> Option<VideoCard> {
     let mut clicked = None;
@@ -72,10 +82,7 @@ pub fn video_grid(ui: &mut egui::Ui, cards: &[VideoCard], pal: &Palette) -> Opti
                 }
                 let thumb = Rect::from_min_size(rect.min, Vec2::new(w, thumb_h));
                 ui.painter().rect_filled(thumb, CornerRadius::same(10), pal.surface2);
-                egui::Image::new(c.thumb())
-                    .corner_radius(CornerRadius::same(10))
-                    .fit_to_exact_size(thumb.size())
-                    .paint_at(ui, thumb);
+                paint_thumb(ui, &c.thumb(), thumb);
                 if resp.hovered() {
                     ui.painter().rect_stroke(thumb, CornerRadius::same(10), Stroke::new(2.0, pal.accent), egui::StrokeKind::Inside);
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -147,10 +154,10 @@ impl WatchwellApp {
                 let playing = self.player.as_ref().map(|p| p.has_media()).unwrap_or(false);
                 let items: [(Page, &str, Icon); 5] = [
                     (Page::Watch, if playing { "Now playing" } else { "Player" }, Icon::Play),
-                    (Page::Home, "Subscriptions", Icon::Live),
-                    (Page::Search, "Search", Icon::Tune),
-                    (Page::Playlists, "Playlists", Icon::Stats),
-                    (Page::Liked, "Liked videos", Icon::Volume),
+                    (Page::Home, "Subscriptions", Icon::Subs),
+                    (Page::Search, "Search", Icon::Search),
+                    (Page::Playlists, "Playlists", Icon::List),
+                    (Page::Liked, "Liked videos", Icon::Heart),
                 ];
                 for (page, label, icon) in items {
                     let selected = std::mem::discriminant(&self.page) == std::mem::discriminant(&page)
@@ -242,10 +249,10 @@ impl WatchwellApp {
                     let mut clicked = None;
                     match self.page.clone() {
                         Page::Home => {
-                            ui.horizontal(|ui| {
-                                page_header(ui, "Subscriptions", Some("Latest uploads from channels you follow"), &pal);
+                            ui.horizontal_top(|ui| {
+                                ui.vertical(|ui| page_header(ui, "Subscriptions", Some("Latest uploads from channels you follow"), &pal));
                                 if self.account.signed_in() {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                                         if ui.button("Refresh").clicked() {
                                             self.account.refresh_subs();
                                         }
@@ -271,7 +278,7 @@ impl WatchwellApp {
                                         .desired_width(480.0)
                                         .margin(egui::Margin::symmetric(10, 7)),
                                 );
-                                let go = icons::pill(ui, Icon::Tune, "Search", pal.accent, pal.on_accent).clicked();
+                                let go = icons::pill(ui, Icon::Search, "Search", pal.accent, pal.on_accent).clicked();
                                 if go || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                     let q = self.search_text.clone();
                                     self.account.run_search(&q);
@@ -308,7 +315,7 @@ impl WatchwellApp {
                                             let t = Rect::from_min_size(rect.min, Vec2::new(w, th));
                                             ui.painter().rect_filled(t, CornerRadius::same(10), pal.surface2);
                                             if let Some(u) = &p.thumb {
-                                                egui::Image::new(u).corner_radius(CornerRadius::same(10)).fit_to_exact_size(t.size()).paint_at(ui, t);
+                                                paint_thumb(ui, u, t);
                                             }
                                             let band = Rect::from_min_max(egui::pos2(t.right() - 90.0, t.top()), t.max);
                                             ui.painter().rect_filled(band, CornerRadius { nw: 0, ne: 10, sw: 0, se: 10 }, Color32::from_black_alpha(170));

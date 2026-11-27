@@ -14,6 +14,11 @@ pub enum Icon {
     Stats,
     Live,
     Tune,
+    Search,
+    List,
+    Heart,
+    Subs,
+    Download,
 }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
@@ -72,6 +77,32 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
             p.circle_filled(ctr, 3.0 * u, c);
             arc(p, ctr, 7.0 * u, st);
             arc_left(p, ctr, 7.0 * u, st);
+        }
+        Icon::Search => {
+            p.circle_stroke(at(10.5, 10.5), 6.0 * u, st);
+            p.line_segment([at(15.0, 15.0), at(20.0, 20.0)], Stroke::new(2.4 * u, c));
+        }
+        Icon::List => {
+            for y in [6.0, 12.0, 18.0] {
+                p.circle_filled(at(4.5, y), 1.6 * u, c);
+                p.line_segment([at(8.5, y), at(20.5, y)], st);
+            }
+        }
+        Icon::Heart => {
+            p.circle_filled(at(8.3, 9.2), 4.4 * u, c);
+            p.circle_filled(at(15.7, 9.2), 4.4 * u, c);
+            p.add(Shape::convex_polygon(vec![at(4.0, 10.8), at(20.0, 10.8), at(12.0, 20.0)], c, Stroke::NONE));
+        }
+        Icon::Subs => {
+            p.rect_stroke(Rect::from_min_max(at(3.0, 6.0), at(21.0, 19.0)), CornerRadius::same((3.0 * u) as u8), st, egui::StrokeKind::Middle);
+            p.line_segment([at(6.0, 3.0), at(18.0, 3.0)], st);
+            p.add(Shape::convex_polygon(vec![at(10.0, 9.5), at(15.0, 12.5), at(10.0, 15.5)], c, Stroke::NONE));
+        }
+        Icon::Download => {
+            p.line_segment([at(12.0, 3.0), at(12.0, 15.0)], st);
+            p.line_segment([at(7.0, 10.5), at(12.0, 15.5)], st);
+            p.line_segment([at(17.0, 10.5), at(12.0, 15.5)], st);
+            p.line_segment([at(4.0, 20.0), at(20.0, 20.0)], st);
         }
         Icon::Tune => {
             for (y, x) in [(6.0, 15.0), (12.0, 8.0), (18.0, 13.0)] {

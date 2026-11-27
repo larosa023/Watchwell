@@ -48,6 +48,9 @@ pub struct PlaybackPrefs {
     pub muted: bool,
     /// Seconds of buffer mpv waits for before resuming after a stall.
     pub resume_buffer_s: f64,
+    /// Browser to borrow YouTube cookies from (only if YouTube asks to "confirm you're not a bot").
+    #[serde(default)]
+    pub cookies_browser: Option<String>,
 }
 
 impl Default for PlaybackPrefs {
@@ -59,6 +62,7 @@ impl Default for PlaybackPrefs {
             volume: 80.0,
             muted: false,
             resume_buffer_s: 3.0,
+            cookies_browser: None,
         }
     }
 }
@@ -369,7 +373,8 @@ impl Player {
         self.open_inner(url, want, start, prefs, 0);
     }
 
-    fn open_inner(&mut self, url: &str, want: Option<Quality>, start: Option<f64>, _prefs: &PlaybackPrefs, retry: u32) {
+    fn open_inner(&mut self, url: &str, want: Option<Quality>, start: Option<f64>, prefs: &PlaybackPrefs, retry: u32) {
+        let cookies = prefs.cookies_browser.clone();
         self.finish_report("replaced");
         self.mpv.command(&["stop"]).ok();
         self.req_counter += 1;
@@ -391,7 +396,7 @@ impl Player {
         let ctx = self.egui_ctx.clone();
         let url = url.to_string();
         std::thread::spawn(move || {
-            let result = extract::extract(&url, None).map_err(|e| e.to_string()).map(|ex| {
+            let result = extract::extract(&url, cookies.as_deref()).map_err(|e| e.to_string()).map(|ex| {
                 // For live HLS, read the segment duration so "seconds behind live" maps to segments.
                 let td = if ex.info.live() {
                     ex.info.select(None, 1080).ok().and_then(|s| target_duration(&s.video.url))
@@ -555,7 +560,14 @@ impl Player {
                     let (want, start) = p.as_ref().map(|p| (p.want, p.start)).unwrap_or((None, None));
                     self.start_playback(ex.info, want, start, td, prefs);
                 }
-                Err(e) => self.status = Status::Error(e),
+                Err(e) => {
+                    let hint = if e.contains("not a bot") {
+                        "\n\nYouTube wants proof you're signed in. Pick a browser under Settings → Playback → Browser cookies and try again."
+                    } else {
+                        ""
+                    };
+                    self.status = Status::Error(format!("{e}{hint}"))
+                }
             }
         }
 

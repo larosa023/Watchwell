@@ -54,7 +54,29 @@ impl Default for Settings {
     }
 }
 
+#[derive(Default)]
+pub struct UpdateUi {
+    pub checking: bool,
+    pub checked: bool,
+    pub available: Option<crate::updater::Release>,
+    pub progress: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    pub installing: bool,
+    pub ready: Option<std::path::PathBuf>,
+    pub message: Option<String>,
+    pub show: bool,
+    pub ytdlp: Option<String>,
+}
+
+enum UpdMsg {
+    Checked(Result<Option<crate::updater::Release>, String>),
+    Installed(Result<std::path::PathBuf, String>),
+    YtDlp(String),
+}
+
 pub struct WatchwellApp {
+    pub(crate) upd: UpdateUi,
+    upd_tx: std::sync::mpsc::Sender<UpdMsg>,
+    upd_rx: std::sync::mpsc::Receiver<UpdMsg>,
     pub(crate) settings: Settings,
     pub(crate) player: Result<Player, String>,
     pub(crate) link: String,
@@ -96,7 +118,12 @@ impl WatchwellApp {
         if let Err(e) = &player {
             log::error!("player init failed: {e}");
         }
+        let (upd_tx, upd_rx) = std::sync::mpsc::channel();
+        crate::updater::cleanup();
         let mut app = Self {
+            upd: UpdateUi::default(),
+            upd_tx,
+            upd_rx,
             applied_theme: Some((settings.theme, settings.accent)),
             page: Page::Watch,
             account,
@@ -115,6 +142,9 @@ impl WatchwellApp {
             selftest,
             started: Instant::now(),
         };
+        if !app.is_test {
+            app.check_updates(&cc.egui_ctx, true);
+        }
         if let Some(u) = initial_url {
             app.link = u;
             app.play_link();
@@ -197,6 +227,125 @@ impl WatchwellApp {
         if m {
             pb.muted = !pb.muted;
             p.set_muted(pb.muted);
+        }
+    }
+
+    fn check_updates(&mut self, ctx: &egui::Context, background: bool) {
+        if self.upd.checking {
+            return;
+        }
+        self.upd.checking = true;
+        self.upd.message = None;
+        let tx = self.upd_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            if background {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+            }
+            let _ = tx.send(UpdMsg::Checked(crate::updater::check().map_err(|e| e.to_string())));
+            if background {
+                // Keep yt-dlp current; YouTube changes break old versions.
+                if let Ok(s) = crate::updater::update_ytdlp() {
+                    let _ = tx.send(UpdMsg::YtDlp(s));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn install_update(&mut self, ctx: &egui::Context) {
+        let Some(rel) = self.upd.available.clone() else { return };
+        self.upd.installing = true;
+        self.upd.message = None;
+        let tx = self.upd_tx.clone();
+        let prog = self.upd.progress.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let c2 = ctx.clone();
+            let r = crate::updater::install(&rel, &move |f| {
+                prog.store((f * 1000.0) as u32, std::sync::atomic::Ordering::Relaxed);
+                c2.request_repaint();
+            });
+            let _ = tx.send(UpdMsg::Installed(r.map_err(|e| format!("{e:#}"))));
+            ctx.request_repaint();
+        });
+    }
+
+    fn update_events(&mut self) {
+        while let Ok(m) = self.upd_rx.try_recv() {
+            match m {
+                UpdMsg::Checked(r) => {
+                    self.upd.checking = false;
+                    self.upd.checked = true;
+                    match r {
+                        Ok(Some(rel)) => self.upd.available = Some(rel),
+                        Ok(None) => self.upd.message = Some(format!("You're on the latest version ({}).", crate::updater::current_version())),
+                        Err(e) => self.upd.message = Some(format!("Update check failed: {e}")),
+                    }
+                }
+                UpdMsg::Installed(r) => {
+                    self.upd.installing = false;
+                    match r {
+                        Ok(p) => self.upd.ready = Some(p),
+                        Err(e) => self.upd.message = Some(e),
+                    }
+                }
+                UpdMsg::YtDlp(s) => self.upd.ytdlp = Some(s),
+            }
+        }
+    }
+
+    fn update_window(&mut self, ctx: &egui::Context) {
+        if !self.upd.show {
+            return;
+        }
+        let pal = theme::palette(theme::is_dark(ctx), self.settings.accent);
+        let mut open = true;
+        egui::Window::new("Update Watchwell")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                if let Some(rel) = self.upd.available.clone() {
+                    ui.label(RichText::new(format!("Version {} is available", rel.version)).size(17.0).strong());
+                    ui.label(RichText::new(format!("You have {}. Download size {:.1} MB.", crate::updater::current_version(), rel.size as f64 / 1e6)).color(pal.muted));
+                    if !rel.notes.is_empty() {
+                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                            ui.label(&rel.notes);
+                        });
+                    }
+                    ui.label(
+                        RichText::new("The download is checked against Watchwell's signing key before anything is replaced.")
+                            .small()
+                            .color(pal.muted),
+                    );
+                    if rel.sig_url.is_none() {
+                        ui.colored_label(pal.danger, "This release isn't signed, so it can't be installed automatically.");
+                    }
+                    ui.add_space(6.0);
+                    if let Some(exe) = self.upd.ready.clone() {
+                        ui.colored_label(pal.ok, "Update verified and installed.");
+                        if icons::pill(ui, Icon::Play, "Restart now", pal.accent, pal.on_accent).clicked() {
+                            if let Ok(p) = &mut self.player {
+                                p.shutdown(None);
+                            }
+                            crate::updater::restart(&exe);
+                        }
+                    } else if self.upd.installing {
+                        let f = self.upd.progress.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
+                        ui.add(egui::ProgressBar::new(f).show_percentage().fill(pal.accent));
+                    } else if rel.sig_url.is_some() && icons::pill(ui, Icon::Download, "Download & install", pal.accent, pal.on_accent).clicked() {
+                        self.install_update(ctx);
+                    }
+                }
+                if let Some(m) = &self.upd.message {
+                    ui.label(m);
+                }
+            });
+        if !open {
+            self.upd.show = false;
         }
     }
 
@@ -288,7 +437,7 @@ impl WatchwellApp {
                     let play = if is_link {
                         icons::pill(ui, Icon::Play, "Play", pal.accent, pal.on_accent)
                     } else {
-                        icons::pill(ui, Icon::Tune, "Search", pal.accent, pal.on_accent)
+                        icons::pill(ui, Icon::Search, "Search", pal.accent, pal.on_accent)
                     };
                     if enter || play.clicked() {
                         self.play_link();
@@ -296,6 +445,12 @@ impl WatchwellApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icons::button(ui, Icon::Settings, 18.0, pal.text).on_hover_text("Settings").clicked() {
                             self.show_settings = !self.show_settings;
+                        }
+                        if let Some(rel) = &self.upd.available {
+                            let label = format!("Update {}", rel.version);
+                            if icons::pill(ui, Icon::Download, &label, pal.accent.gamma_multiply(0.25), pal.accent).clicked() {
+                                self.upd.show = true;
+                            }
                         }
                         let c = if self.settings.show_stats { pal.accent } else { pal.text };
                         if icons::button(ui, Icon::Stats, 18.0, c).on_hover_text("Playback health (I)").clicked() {
@@ -675,6 +830,18 @@ impl WatchwellApp {
                         }
                     }
                     ui.end_row();
+                    ui.label("Browser cookies").on_hover_text(
+                        "Only needed if YouTube says \"Sign in to confirm you're not a bot\" or for members-only videos. \
+                         Firefox works best; Chrome/Edge may need to be closed first.",
+                    );
+                    let cur = pb.cookies_browser.clone().unwrap_or_else(|| "Off".into());
+                    egui::ComboBox::from_id_salt("cookies").selected_text(cur).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut pb.cookies_browser, None, "Off");
+                        for b in ["firefox", "edge", "chrome", "brave"] {
+                            ui.selectable_value(&mut pb.cookies_browser, Some(b.to_string()), b);
+                        }
+                    });
+                    ui.end_row();
                     ui.label("Hardware decoding");
                     let before = pb.hwdec.clone();
                     egui::ComboBox::from_id_salt("hwdec").selected_text(hwdec_label(&pb.hwdec)).show_ui(ui, |ui| {
@@ -695,6 +862,22 @@ impl WatchwellApp {
                 ui.separator();
                 ui.heading("About");
                 ui.label(format!("Watchwell {}", env!("CARGO_PKG_VERSION")));
+                ui.horizontal(|ui| {
+                    if self.upd.checking {
+                        ui.add(egui::Spinner::new());
+                        ui.label("Checking…");
+                    } else if ui.button("Check for updates").clicked() {
+                        self.upd.show = true;
+                        let ctx = ui.ctx().clone();
+                        self.check_updates(&ctx, false);
+                    }
+                });
+                if let Some(m) = &self.upd.message {
+                    ui.label(RichText::new(m).small());
+                }
+                if let Some(y) = &self.upd.ytdlp {
+                    ui.label(RichText::new(format!("yt-dlp: {y}")).small().color(pal.muted));
+                }
                 let dir = crate::metrics::data_dir();
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("Data & playback reports: {}", dir.display())).small());
@@ -719,6 +902,7 @@ impl eframe::App for WatchwellApp {
         }
         self.handle_keys(&ctx);
         self.run_selftest(&ctx);
+        self.update_events();
         if let Ok(p) = &self.player {
             let title = match &p.info {
                 Some(i) if p.has_media() => format!("{} — Watchwell", i.title),
@@ -757,6 +941,7 @@ impl eframe::App for WatchwellApp {
         if self.show_settings {
             self.settings_window(&ctx);
         }
+        self.update_window(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
