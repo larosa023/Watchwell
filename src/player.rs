@@ -1,0 +1,653 @@
+//! Playback engine: libmpv core + OpenGL render into the egui frame.
+
+use crate::extract::{self, Quality, Selection, VideoInfo};
+use crate::metrics::{self, SessionReport};
+use crate::mpv::{self, Event, Mpv, RenderContext};
+use anyhow::Result;
+use eframe::egui;
+use eframe::glow::{self, HasContext};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum LiveDelay {
+    Edge,
+    Seconds(u32),
+}
+
+impl LiveDelay {
+    pub const CHOICES: [LiveDelay; 5] =
+        [LiveDelay::Edge, LiveDelay::Seconds(10), LiveDelay::Seconds(15), LiveDelay::Seconds(30), LiveDelay::Seconds(60)];
+    pub fn label(&self) -> String {
+        match self {
+            LiveDelay::Edge => "At live edge (lowest delay)".into(),
+            LiveDelay::Seconds(s) => format!("{s} s behind live"),
+        }
+    }
+    pub fn short(&self) -> String {
+        match self {
+            LiveDelay::Edge => "0s".into(),
+            LiveDelay::Seconds(s) => format!("{s}s"),
+        }
+    }
+    fn secs(&self) -> f64 {
+        match self {
+            LiveDelay::Edge => 0.0,
+            LiveDelay::Seconds(s) => *s as f64,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PlaybackPrefs {
+    pub max_height: u32,
+    pub live_delay: LiveDelay,
+    pub hwdec: String,
+    pub volume: f64,
+    pub muted: bool,
+    /// Seconds of buffer mpv waits for before resuming after a stall.
+    pub resume_buffer_s: f64,
+}
+
+impl Default for PlaybackPrefs {
+    fn default() -> Self {
+        Self {
+            max_height: 1080,
+            live_delay: LiveDelay::Seconds(15),
+            hwdec: "auto-safe".into(),
+            volume: 80.0,
+            muted: false,
+            resume_buffer_s: 3.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Idle,
+    Resolving,
+    Buffering,
+    Playing,
+    Paused,
+    Ended,
+    Error(String),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub hwdec: String,
+    pub video_codec: String,
+    pub width: i64,
+    pub height: i64,
+    pub fps: f64,
+    pub buffer_s: f64,
+    pub cache_speed_bps: f64,
+    pub dropped: i64,
+    pub decoder_dropped: i64,
+    pub stalls: u32,
+    pub stalled_s: f64,
+    pub working_set: u64,
+    pub private_bytes: u64,
+    pub extract_ms: u64,
+    pub first_frame_ms: Option<u64>,
+    pub live_segment_s: Option<f64>,
+    pub audio_codec: String,
+}
+
+/// GL-side video surface, shared with the egui paint callback.
+pub struct GlVideo {
+    rc: Option<RenderContext>,
+    fbo: Option<glow::Framebuffer>,
+    tex: Option<glow::Texture>,
+    size: (i32, i32),
+}
+
+impl GlVideo {
+    fn paint(&mut self, info: &egui::PaintCallbackInfo, gl: &glow::Context) {
+        let Some(rc) = &self.rc else { return };
+        let vp = info.viewport_in_pixels();
+        let (w, h) = (vp.width_px.max(1), vp.height_px.max(1));
+        unsafe {
+            let prev = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32;
+            if self.fbo.is_none() || self.size != (w, h) {
+                if let Some(t) = self.tex.take() {
+                    gl.delete_texture(t);
+                }
+                if let Some(f) = self.fbo.take() {
+                    gl.delete_framebuffer(f);
+                }
+                let tex = gl.create_texture().unwrap();
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    w,
+                    h,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(None),
+                );
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+                let fbo = gl.create_framebuffer().unwrap();
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                self.tex = Some(tex);
+                self.fbo = Some(fbo);
+                self.size = (w, h);
+            }
+            let fbo = self.fbo.unwrap();
+            gl.disable(glow::SCISSOR_TEST);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            rc.render(fbo.0.get() as i32, w, h, true);
+            // mpv may leave its own GL state behind; reset what affects blits.
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::FRAMEBUFFER_SRGB);
+            gl.color_mask(true, true, true, true);
+            // Blit into egui's target at the callback rect.
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
+            gl.bind_framebuffer(
+                glow::DRAW_FRAMEBUFFER,
+                std::num::NonZeroU32::new(prev).map(glow::NativeFramebuffer),
+            );
+            gl.blit_framebuffer(
+                0,
+                0,
+                w,
+                h,
+                vp.left_px,
+                vp.from_bottom_px,
+                vp.left_px + w,
+                vp.from_bottom_px + h,
+                glow::COLOR_BUFFER_BIT,
+                glow::NEAREST,
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, std::num::NonZeroU32::new(prev).map(glow::NativeFramebuffer));
+        }
+        rc.report_swap();
+    }
+
+    pub fn destroy(&mut self, gl: &glow::Context) {
+        self.rc = None;
+        unsafe {
+            if let Some(t) = self.tex.take() {
+                gl.delete_texture(t);
+            }
+            if let Some(f) = self.fbo.take() {
+                gl.delete_framebuffer(f);
+            }
+        }
+    }
+}
+
+struct ExtractDone {
+    req: u64,
+    result: Result<(extract::Extracted, Option<f64>), String>,
+}
+
+struct Pending {
+    url: String,
+    want: Option<Quality>,
+    start: Option<f64>,
+    requested_at: Instant,
+    retry: u32,
+}
+
+pub struct Player {
+    mpv: Arc<Mpv>,
+    pub video: Arc<Mutex<GlVideo>>,
+    pub status: Status,
+    pub info: Option<VideoInfo>,
+    pub selection: Option<Selection>,
+    pub stats: Stats,
+    pub time_pos: f64,
+    pub duration: f64,
+    pub url: Option<String>,
+    egui_ctx: egui::Context,
+    tx: Sender<ExtractDone>,
+    rx: Receiver<ExtractDone>,
+    req_counter: u64,
+    pending: Option<Pending>,
+    loaded_at: Option<Instant>,
+    requested_at: Option<Instant>,
+    first_frame: bool,
+    paused_for_cache: bool,
+    stall_started: Option<Instant>,
+    last_sample: Instant,
+    report: Option<SessionReport>,
+    buf_samples: Vec<f64>,
+    mem_samples: Vec<f64>,
+    play_started: Option<Instant>,
+    retries: u32,
+    pub last_error_log: Vec<String>,
+}
+
+unsafe extern "C" fn wakeup(d: *mut std::ffi::c_void) {
+    let ctx = &*(d as *const egui::Context);
+    ctx.request_repaint();
+}
+
+impl Player {
+    pub fn new(cc: &eframe::CreationContext<'_>, prefs: &PlaybackPrefs) -> Result<Self> {
+        let mpv = Mpv::new()?;
+        let opts: &[(&str, &str)] = &[
+            ("vo", "libmpv"),
+            ("config", "no"),
+            ("load-scripts", "no"),
+            ("ytdl", "no"),
+            ("terminal", "no"),
+            ("osc", "no"),
+            ("osd-level", "0"),
+            ("input-default-bindings", "no"),
+            ("input-vo-keyboard", "no"),
+            ("idle", "yes"),
+            ("keep-open", "yes"),
+            ("cache", "yes"),
+            ("cache-pause-initial", "no"),
+            ("demuxer-max-bytes", "400MiB"),
+            ("demuxer-max-back-bytes", "100MiB"),
+            ("demuxer-readahead-secs", "60"),
+            ("network-timeout", "20"),
+            ("audio-client-name", "Watchwell"),
+            ("hr-seek", "yes"),
+        ];
+        for (k, v) in opts {
+            if let Err(e) = mpv.set_option(k, v) {
+                log::warn!("{e}");
+            }
+        }
+        mpv.set_option("hwdec", &prefs.hwdec).ok();
+        mpv.set_option("cache-pause-wait", &format!("{}", prefs.resume_buffer_s)).ok();
+        mpv.set_option("volume", &format!("{}", prefs.volume)).ok();
+        mpv.set_option("mute", if prefs.muted { "yes" } else { "no" }).ok();
+        mpv.initialize()?;
+        let lvl = std::env::var("WATCHWELL_MPVLOG").unwrap_or_else(|_| "warn".into());
+        mpv.request_log_messages(&lvl).ok();
+
+        let ctx_box = Box::leak(Box::new(cc.egui_ctx.clone()));
+        unsafe { mpv.set_wakeup_callback(wakeup, ctx_box as *mut egui::Context as *mut _) };
+
+        let gpa = cc.get_proc_address.clone().ok_or_else(|| anyhow::anyhow!("OpenGL renderer unavailable"))?;
+        let repaint_ctx = cc.egui_ctx.clone();
+        let rc = RenderContext::new(&mpv, Box::new(move |n| gpa(n)), Box::new(move || repaint_ctx.request_repaint()))?;
+
+        let (tx, rx) = channel();
+        Ok(Player {
+            mpv: Arc::new(mpv),
+            video: Arc::new(Mutex::new(GlVideo { rc: Some(rc), fbo: None, tex: None, size: (0, 0) })),
+            status: Status::Idle,
+            info: None,
+            selection: None,
+            stats: Stats::default(),
+            time_pos: 0.0,
+            duration: 0.0,
+            url: None,
+            egui_ctx: cc.egui_ctx.clone(),
+            tx,
+            rx,
+            req_counter: 0,
+            pending: None,
+            loaded_at: None,
+            requested_at: None,
+            first_frame: false,
+            paused_for_cache: false,
+            stall_started: None,
+            last_sample: Instant::now(),
+            report: None,
+            buf_samples: vec![],
+            mem_samples: vec![],
+            play_started: None,
+            retries: 0,
+            last_error_log: vec![],
+        })
+    }
+
+    pub fn paint_callback(&self, rect: egui::Rect) -> egui::PaintCallback {
+        let video = self.video.clone();
+        egui::PaintCallback {
+            rect,
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
+                if let Ok(mut v) = video.lock() {
+                    v.paint(&info, painter.gl());
+                }
+            })),
+        }
+    }
+
+    /// Start playing a URL (resolves streams on a background thread).
+    pub fn open(&mut self, url: &str, want: Option<Quality>, start: Option<f64>, prefs: &PlaybackPrefs) {
+        self.open_inner(url, want, start, prefs, 0);
+    }
+
+    fn open_inner(&mut self, url: &str, want: Option<Quality>, start: Option<f64>, _prefs: &PlaybackPrefs, retry: u32) {
+        self.finish_report("replaced");
+        self.mpv.command(&["stop"]).ok();
+        self.req_counter += 1;
+        let req = self.req_counter;
+        self.status = Status::Resolving;
+        self.url = Some(url.to_string());
+        self.selection = None;
+        if retry == 0 {
+            self.info = None;
+            self.retries = 0;
+        }
+        self.stats = Stats::default();
+        self.first_frame = false;
+        self.last_error_log.clear();
+        let now = Instant::now();
+        self.requested_at = Some(now);
+        self.pending = Some(Pending { url: url.to_string(), want, start, requested_at: now, retry });
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let url = url.to_string();
+        std::thread::spawn(move || {
+            let result = extract::extract(&url, None).map_err(|e| e.to_string()).map(|ex| {
+                // For live HLS, read the segment duration so "seconds behind live" maps to segments.
+                let td = if ex.info.live() {
+                    ex.info.select(None, 1080).ok().and_then(|s| target_duration(&s.video.url))
+                } else {
+                    None
+                };
+                (ex, td)
+            });
+            let _ = tx.send(ExtractDone { req, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_playback(&mut self, info: VideoInfo, want: Option<Quality>, start: Option<f64>, td: Option<f64>, prefs: &PlaybackPrefs) {
+        let sel = match info.select(want, prefs.max_height) {
+            Ok(s) => s,
+            Err(e) => {
+                self.status = Status::Error(e.to_string());
+                self.info = Some(info);
+                return;
+            }
+        };
+        let live = info.live();
+        let m = &self.mpv;
+        if let Some(ua) = sel.video.http_headers.get("User-Agent") {
+            m.set_prop("user-agent", ua).ok();
+        }
+        if live {
+            let seg = td.unwrap_or(5.0).max(0.5);
+            let n = match prefs.live_delay {
+                LiveDelay::Edge => 1,
+                d => ((d.secs() / seg).ceil() as i64).max(2),
+            };
+            m.set_prop("demuxer-lavf-o", &format!("live_start_index=-{n},seg_max_retry=5,m3u8_hold_counters=30")).ok();
+            self.stats.live_segment_s = td;
+        } else {
+            m.set_prop("demuxer-lavf-o", "").ok();
+        }
+        m.command(&["change-list", "audio-files", "clr", ""]).ok();
+        if let Some(a) = &sel.audio {
+            m.command(&["change-list", "audio-files", "append", &a.url]).ok();
+        }
+        m.set_prop("start", &start.map(|s| format!("{s}")).unwrap_or_else(|| "none".into())).ok();
+        m.set_prop("force-media-title", &info.title).ok();
+        m.set_flag("pause", false).ok();
+        if let Err(e) = m.command(&["loadfile", &sel.video.url, "replace"]) {
+            self.status = Status::Error(e.to_string());
+            return;
+        }
+        self.loaded_at = Some(Instant::now());
+        self.status = Status::Buffering;
+        self.paused_for_cache = false;
+        self.stall_started = None;
+        self.buf_samples.clear();
+        self.mem_samples.clear();
+        self.report = Some(SessionReport {
+            started_at_unix: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+            url: self.url.clone().unwrap_or_default(),
+            title: info.title.clone(),
+            live,
+            quality: sel.quality.to_string(),
+            live_delay_target_s: live.then(|| prefs.live_delay.secs()),
+            extract_ms: self.stats.extract_ms,
+            ..Default::default()
+        });
+        self.selection = Some(sel);
+        self.info = Some(info);
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.info.as_ref().map(|i| i.live()).unwrap_or(false)
+    }
+
+    pub fn set_quality(&mut self, q: Option<Quality>, prefs: &PlaybackPrefs) {
+        let Some(info) = self.info.clone() else { return };
+        let start = (!info.live()).then_some(self.time_pos);
+        self.finish_report("quality change");
+        self.stats.first_frame_ms = None;
+        self.first_frame = false;
+        self.requested_at = Some(Instant::now());
+        self.start_playback(info, q, start, self.stats.live_segment_s, prefs);
+    }
+
+    /// Re-open a live stream at the configured delay (re-resolves URLs).
+    pub fn reload_live(&mut self, prefs: &PlaybackPrefs) {
+        if let Some(url) = self.url.clone() {
+            let q = self.selection.as_ref().map(|s| s.quality);
+            self.open(&url, q, None, prefs);
+        }
+    }
+
+    pub fn toggle_pause(&mut self) {
+        let p = self.mpv.get_bool("pause").unwrap_or(false);
+        self.mpv.set_flag("pause", !p).ok();
+    }
+    pub fn paused(&self) -> bool {
+        self.mpv.get_bool("pause").unwrap_or(false)
+    }
+    pub fn seek_abs(&self, t: f64) {
+        self.mpv.command_async(&["seek", &format!("{t}"), "absolute+exact"]).ok();
+    }
+    pub fn seek_rel(&self, t: f64) {
+        self.mpv.command_async(&["seek", &format!("{t}"), "relative"]).ok();
+    }
+    pub fn set_volume(&self, v: f64) {
+        self.mpv.set_double("volume", v).ok();
+    }
+    pub fn set_muted(&self, m: bool) {
+        self.mpv.set_flag("mute", m).ok();
+    }
+    pub fn set_hwdec(&self, h: &str) {
+        self.mpv.set_prop("hwdec", h).ok();
+    }
+    pub fn set_resume_buffer(&self, s: f64) {
+        self.mpv.set_prop("cache-pause-wait", &format!("{s}")).ok();
+    }
+    pub fn stop(&mut self) {
+        self.finish_report("stopped");
+        self.mpv.command(&["stop"]).ok();
+        self.status = Status::Idle;
+        self.info = None;
+        self.selection = None;
+        self.url = None;
+        self.req_counter += 1;
+    }
+    pub fn has_media(&self) -> bool {
+        !matches!(self.status, Status::Idle | Status::Resolving | Status::Error(_))
+    }
+    pub fn has_frame(&self) -> bool {
+        self.first_frame
+    }
+
+    /// Process mpv events and refresh stats. Call once per UI frame.
+    pub fn update(&mut self, prefs: &PlaybackPrefs) {
+        while let Ok(done) = self.rx.try_recv() {
+            if done.req != self.req_counter {
+                continue;
+            }
+            let p = self.pending.take();
+            match done.result {
+                Ok((ex, td)) => {
+                    self.stats.extract_ms = ex.took.as_millis() as u64;
+                    let (want, start) = p.as_ref().map(|p| (p.want, p.start)).unwrap_or((None, None));
+                    self.start_playback(ex.info, want, start, td, prefs);
+                }
+                Err(e) => self.status = Status::Error(e),
+            }
+        }
+
+        while let Some(ev) = self.mpv.poll_event() {
+            match ev {
+                Event::PlaybackRestart => {
+                    if !self.first_frame && self.loaded_at.is_some() {
+                        self.first_frame = true;
+                        self.play_started = Some(Instant::now());
+                        let ms = self.requested_at.map(|t| t.elapsed().as_millis() as u64);
+                        self.stats.first_frame_ms = ms;
+                        log::info!("first frame: {:?} ms after request (resolve {} ms)", ms, self.stats.extract_ms);
+                        if let Some(r) = &mut self.report {
+                            r.total_startup_ms = ms;
+                            r.first_frame_ms = self.loaded_at.map(|t| t.elapsed().as_millis() as u64);
+                        }
+                    }
+                }
+                Event::EndFile { reason, error } => {
+                    if reason == mpv::END_FILE_ERROR || (reason == mpv::END_FILE_EOF && self.is_live()) {
+                        let watched = self.play_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+                        if self.is_live() && watched > 10.0 && self.retries < 3 {
+                            // Live stream hiccup or expired URL: re-resolve and resume at the configured delay.
+                            self.retries += 1;
+                            let r = self.retries;
+                            self.finish_report("reconnect");
+                            if let Some(url) = self.url.clone() {
+                                let q = self.selection.as_ref().map(|s| s.quality);
+                                self.open_inner(&url, q, None, prefs, r);
+                            }
+                        } else if reason == mpv::END_FILE_ERROR {
+                            let detail = self.last_error_log.last().cloned().unwrap_or_default();
+                            self.status = Status::Error(format!(
+                                "Playback failed: {}{}",
+                                error.unwrap_or_default(),
+                                if detail.is_empty() { String::new() } else { format!(" — {detail}") }
+                            ));
+                            self.finish_report("error");
+                        } else {
+                            self.status = Status::Ended;
+                            self.finish_report("stream ended");
+                        }
+                    }
+                }
+                Event::Log { prefix, level, text } => {
+                    log::warn!("mpv [{prefix}] {level}: {text}");
+                    if level == "error" || level == "fatal" {
+                        self.last_error_log.push(text);
+                        if self.last_error_log.len() > 20 {
+                            self.last_error_log.remove(0);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if matches!(self.status, Status::Buffering | Status::Playing | Status::Paused) {
+            let m = &self.mpv;
+            self.time_pos = m.get_f64("time-pos").unwrap_or(0.0);
+            self.duration = m.get_f64("duration").unwrap_or(0.0);
+            let pfc = m.get_bool("paused-for-cache").unwrap_or(false);
+            let paused = m.get_bool("pause").unwrap_or(false);
+            let eof = m.get_bool("eof-reached").unwrap_or(false);
+
+            if self.first_frame {
+                if pfc && !self.paused_for_cache {
+                    self.stats.stalls += 1;
+                    self.stall_started = Some(Instant::now());
+                } else if !pfc && self.paused_for_cache {
+                    if let Some(s) = self.stall_started.take() {
+                        self.stats.stalled_s += s.elapsed().as_secs_f64();
+                    }
+                }
+            }
+            self.paused_for_cache = pfc;
+            self.status = if eof && !self.is_live() {
+                Status::Ended
+            } else if !self.first_frame || pfc {
+                Status::Buffering
+            } else if paused {
+                Status::Paused
+            } else {
+                Status::Playing
+            };
+
+            if self.last_sample.elapsed() >= Duration::from_millis(500) {
+                self.last_sample = Instant::now();
+                let s = &mut self.stats;
+                s.hwdec = m.get_str("hwdec-current").unwrap_or_default();
+                s.video_codec = m.get_str("video-format").unwrap_or_default();
+                s.audio_codec = m.get_str("audio-codec-name").unwrap_or_default();
+                s.width = m.get_i64("video-params/w").unwrap_or(0);
+                s.height = m.get_i64("video-params/h").unwrap_or(0);
+                s.fps = m.get_f64("estimated-vf-fps").or_else(|| m.get_f64("container-fps")).unwrap_or(0.0);
+                s.buffer_s = m.get_f64("demuxer-cache-duration").unwrap_or(0.0);
+                s.cache_speed_bps = m.get_f64("cache-speed").unwrap_or(0.0);
+                s.dropped = m.get_i64("frame-drop-count").unwrap_or(0);
+                s.decoder_dropped = m.get_i64("decoder-frame-drop-count").unwrap_or(0);
+                let (ws, pb) = metrics::process_memory();
+                s.working_set = ws;
+                s.private_bytes = pb;
+                if std::env::var_os("WATCHWELL_DEBUG").is_some() {
+                    log::info!(
+                        "status={:?} t={:.1} buf={:.1}s hw={} {}x{} fps={:.1} drop={}/{} stalls={} mem={}MB",
+                        self.status, self.time_pos, s.buffer_s, s.hwdec, s.width, s.height, s.fps, s.dropped,
+                        s.decoder_dropped, s.stalls, ws / 1048576
+                    );
+                }
+                if self.first_frame && !paused {
+                    self.buf_samples.push(s.buffer_s);
+                    self.mem_samples.push(ws as f64 / 1048576.0);
+                }
+            }
+        }
+    }
+
+    fn finish_report(&mut self, reason: &str) {
+        let Some(mut r) = self.report.take() else { return };
+        if let Some(s) = self.stall_started.take() {
+            self.stats.stalled_s += s.elapsed().as_secs_f64();
+        }
+        let s = &self.stats;
+        r.hwdec = s.hwdec.clone();
+        r.video_codec = s.video_codec.clone();
+        r.watched_s = self.play_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+        r.stalls = s.stalls;
+        r.stalled_s = s.stalled_s;
+        r.dropped_frames = s.dropped;
+        r.decoder_dropped_frames = s.decoder_dropped;
+        if !self.buf_samples.is_empty() {
+            r.min_buffer_s = self.buf_samples.iter().cloned().reduce(f64::min);
+            r.avg_buffer_s = Some(self.buf_samples.iter().sum::<f64>() / self.buf_samples.len() as f64);
+        }
+        if !self.mem_samples.is_empty() {
+            r.peak_working_set_mb = self.mem_samples.iter().cloned().fold(0.0, f64::max);
+            r.avg_working_set_mb = self.mem_samples.iter().sum::<f64>() / self.mem_samples.len() as f64;
+        }
+        r.end_reason = reason.into();
+        self.play_started = None;
+        metrics::append_report(&r);
+    }
+
+    pub fn shutdown(&mut self, gl: Option<&glow::Context>) {
+        self.finish_report("app closed");
+        if let (Some(gl), Ok(mut v)) = (gl, self.video.lock()) {
+            v.destroy(gl);
+        }
+    }
+}
+
+/// Fetch an HLS media playlist and return its #EXT-X-TARGETDURATION.
+fn target_duration(url: &str) -> Option<f64> {
+    let mut resp = ureq::get(url).call().ok()?;
+    let body = resp.body_mut().read_to_string().ok()?;
+    body.lines()
+        .find_map(|l| l.strip_prefix("#EXT-X-TARGETDURATION:"))
+        .and_then(|v| v.trim().parse::<f64>().ok())
+}

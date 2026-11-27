@@ -1,0 +1,74 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Fetch runtime (libmpv, yt-dlp, deno)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force dist/Watchwell/runtime | Out-Null
+          # libmpv (shinchiro builds: static, includes FFmpeg with D3D11VA/NVDEC/DXVA2)
+          $rel = gh api repos/shinchiro/mpv-winbuild-cmake/releases/latest | ConvertFrom-Json
+          $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d{8}-git-.*\.7z$' } | Select-Object -First 1
+          Write-Host "libmpv: $($asset.name)"
+          Invoke-WebRequest $asset.browser_download_url -OutFile mpv-dev.7z
+          7z e mpv-dev.7z libmpv-2.dll -odist/Watchwell/runtime -y | Out-Null
+          # yt-dlp
+          Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe -OutFile dist/Watchwell/runtime/yt-dlp.exe
+          # deno (JavaScript runtime yt-dlp needs for YouTube's player challenges)
+          Invoke-WebRequest https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip -OutFile deno.zip
+          Expand-Archive deno.zip -DestinationPath dist/Watchwell/runtime -Force
+          Copy-Item target/release/watchwell.exe dist/Watchwell/Watchwell.exe
+          Get-ChildItem -Recurse dist | Format-Table FullName, Length
+          dist/Watchwell/runtime/yt-dlp.exe --version
+          "libmpv: $($asset.name)" | Out-File dist/Watchwell/runtime/VERSIONS.txt
+          "yt-dlp: $(dist/Watchwell/runtime/yt-dlp.exe --version)" | Out-File -Append dist/Watchwell/runtime/VERSIONS.txt
+          "$(dist/Watchwell/runtime/deno.exe --version | Select-Object -First 1)" | Out-File -Append dist/Watchwell/runtime/VERSIONS.txt
+
+      - name: Smoke test (engine loads, window opens)
+        shell: pwsh
+        run: |
+          $p = Start-Process dist/Watchwell/Watchwell.exe -PassThru
+          Start-Sleep 8
+          if ($p.HasExited) { throw "Watchwell exited early with code $($p.ExitCode)" }
+          Stop-Process $p
+          Write-Host "Window stayed up for 8 s"
+
+      - name: Package
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/Watchwell -DestinationPath Watchwell-windows-x64.zip
+          (Get-FileHash Watchwell-windows-x64.zip -Algorithm SHA256).Hash.ToLower() + "  Watchwell-windows-x64.zip" | Out-File -Encoding ascii Watchwell-windows-x64.zip.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Watchwell-windows-x64
+          path: |
+            Watchwell-windows-x64.zip
+            Watchwell-windows-x64.zip.sha256

@@ -1,0 +1,763 @@
+//! Watchwell UI.
+
+use crate::extract::{self, Quality};
+use crate::icons::{self, Icon};
+use crate::player::{LiveDelay, PlaybackPrefs, Player, Status};
+use crate::theme::{self, ThemeMode, ACCENTS};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Key, Layout, Rect, RichText, Sense, Stroke, UiBuilder,
+    Vec2,
+};
+use std::time::Instant;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: ThemeMode,
+    pub accent: [u8; 3],
+    pub playback: PlaybackPrefs,
+    pub show_stats: bool,
+    pub recent: Vec<RecentItem>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RecentItem {
+    pub url: String,
+    pub title: String,
+    pub channel: String,
+    pub live: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::System,
+            accent: ACCENTS[0].1,
+            playback: PlaybackPrefs::default(),
+            show_stats: false,
+            recent: vec![],
+        }
+    }
+}
+
+pub struct WatchwellApp {
+    settings: Settings,
+    player: Result<Player, String>,
+    link: String,
+    link_error: Option<String>,
+    fullscreen: bool,
+    show_settings: bool,
+    last_pointer_move: Instant,
+    last_pointer_pos: Option<egui::Pos2>,
+    seek_drag: Option<f64>,
+    applied_theme: Option<(ThemeMode, [u8; 3])>,
+    recorded_recent_for: Option<String>,
+}
+
+impl WatchwellApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_url: Option<String>) -> Self {
+        let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, "settings")).unwrap_or_default();
+        theme::apply(&cc.egui_ctx, settings.theme, settings.accent);
+        let player = Player::new(cc, &settings.playback).map_err(|e| format!("{e:#}"));
+        if let Err(e) = &player {
+            log::error!("player init failed: {e}");
+        }
+        let mut app = Self {
+            applied_theme: Some((settings.theme, settings.accent)),
+            settings,
+            player,
+            link: String::new(),
+            link_error: None,
+            fullscreen: false,
+            show_settings: false,
+            last_pointer_move: Instant::now(),
+            last_pointer_pos: None,
+            seek_drag: None,
+            recorded_recent_for: None,
+        };
+        if let Some(u) = initial_url {
+            app.link = u;
+            app.play_link();
+        }
+        app
+    }
+
+    fn play_link(&mut self) {
+        match extract::normalize_input(&self.link) {
+            Some(url) => {
+                self.link_error = None;
+                if let Ok(p) = &mut self.player {
+                    p.open(&url, None, None, &self.settings.playback);
+                }
+            }
+            None => self.link_error = Some("That doesn't look like a YouTube link or video ID.".into()),
+        }
+    }
+
+    fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        set_fs(&mut self.fullscreen, ctx, on);
+    }
+
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let (space, f, esc, left, right, up, down, m, l, s) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::Space) || i.key_pressed(Key::K),
+                i.key_pressed(Key::F),
+                i.key_pressed(Key::Escape),
+                i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowRight),
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(Key::M),
+                i.key_pressed(Key::L) && i.modifiers.command,
+                i.key_pressed(Key::I),
+            )
+        });
+        if f {
+            let on = !self.fullscreen;
+            self.set_fullscreen(ctx, on);
+        }
+        if esc && self.fullscreen {
+            self.set_fullscreen(ctx, false);
+        }
+        if s {
+            self.settings.show_stats = !self.settings.show_stats;
+        }
+        if l {
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique("link-field")));
+        }
+        let Ok(p) = &mut self.player else { return };
+        if space && p.has_media() {
+            p.toggle_pause();
+        }
+        if !p.is_live() && p.has_media() {
+            if left {
+                p.seek_rel(-5.0);
+            }
+            if right {
+                p.seek_rel(5.0);
+            }
+        }
+        let pb = &mut self.settings.playback;
+        if up || down {
+            pb.volume = (pb.volume + if up { 5.0 } else { -5.0 }).clamp(0.0, 130.0);
+            p.set_volume(pb.volume);
+        }
+        if m {
+            pb.muted = !pb.muted;
+            p.set_muted(pb.muted);
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let pal = theme::palette(theme::is_dark(ui.ctx()), self.settings.accent);
+        egui::Panel::top("top")
+            .exact_size(56.0)
+            .frame(egui::Frame::new().fill(pal.surface).inner_margin(egui::Margin::symmetric(14, 10)))
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    // Wordmark
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::hover());
+                    ui.painter().rect_filled(r, CornerRadius::same(7), pal.accent);
+                    let c = r.center();
+                    ui.painter().add(egui::Shape::convex_polygon(
+                        vec![c + Vec2::new(-4.0, -6.5), c + Vec2::new(7.0, 0.0), c + Vec2::new(-4.0, 6.5)],
+                        pal.on_accent,
+                        Stroke::NONE,
+                    ));
+                    ui.label(RichText::new("Watchwell").size(17.0).strong());
+                    ui.add_space(16.0);
+
+                    let right_w = 150.0;
+                    let field_w = (ui.available_width() - right_w - 90.0).clamp(160.0, 720.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.link)
+                            .id(egui::Id::unique("link-field"))
+                            .hint_text("Paste a YouTube link, video ID, or @channel (Ctrl+L)")
+                            .desired_width(field_w)
+                            .margin(egui::Margin::symmetric(10, 7)),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let play = icons::pill(ui, Icon::Play, "Play", pal.accent, pal.on_accent);
+                    if enter || play.clicked() {
+                        self.play_link();
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icons::button(ui, Icon::Settings, 18.0, pal.text).on_hover_text("Settings").clicked() {
+                            self.show_settings = !self.show_settings;
+                        }
+                        let c = if self.settings.show_stats { pal.accent } else { pal.text };
+                        if icons::button(ui, Icon::Stats, 18.0, c).on_hover_text("Playback health (I)").clicked() {
+                            self.settings.show_stats = !self.settings.show_stats;
+                        }
+                    });
+                });
+            });
+        if let Some(e) = &self.link_error {
+            let e = e.clone();
+            egui::Panel::top("linkerr").frame(egui::Frame::new().fill(pal.surface).inner_margin(egui::Margin::symmetric(14, 4))).show(ui, |ui| {
+                ui.colored_label(pal.danger, e);
+            });
+        }
+    }
+
+    fn info_strip(&mut self, ui: &mut egui::Ui) {
+        let pal = theme::palette(theme::is_dark(ui.ctx()), self.settings.accent);
+        let Ok(p) = &self.player else { return };
+        let Some(info) = &p.info else { return };
+        egui::Panel::bottom("info")
+            .frame(egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin::symmetric(18, 12)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if info.live() {
+                        live_pill(ui, pal.danger);
+                    }
+                    ui.label(RichText::new(&info.title).size(18.0).strong());
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(info.author()).color(pal.muted));
+                    if let Some(v) = info.concurrent_view_count.filter(|_| info.live()) {
+                        ui.label(RichText::new(format!("·  {} watching", compact(v))).color(pal.muted));
+                    } else if let Some(v) = info.view_count {
+                        ui.label(RichText::new(format!("·  {} views", compact(v))).color(pal.muted));
+                    }
+                });
+            });
+    }
+
+    fn video_area(&mut self, ui: &mut egui::Ui) {
+        let dark = theme::is_dark(ui.ctx());
+        let pal = theme::palette(dark, self.settings.accent);
+        let rect = ui.max_rect();
+        let resp = ui.interact(rect, egui::Id::unique("video"), Sense::click());
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::BLACK);
+
+        let player = match &mut self.player {
+            Ok(p) => p,
+            Err(e) => {
+                let e = e.clone();
+                center_card(ui, rect, |ui| {
+                    ui.label(RichText::new("Playback engine couldn't start").size(18.0).strong().color(Color32::WHITE));
+                    ui.label(RichText::new(e).color(Color32::from_gray(190)));
+                });
+                return;
+            }
+        };
+
+        if player.has_media() {
+            ui.painter().add(player.paint_callback(rect));
+        }
+
+        // Pointer activity drives control auto-hide.
+        let pos = ui.input(|i| i.pointer.hover_pos());
+        if pos != self.last_pointer_pos {
+            self.last_pointer_pos = pos;
+            self.last_pointer_move = Instant::now();
+        }
+        if resp.double_clicked() {
+            let on = !self.fullscreen;
+            set_fs(&mut self.fullscreen, ui.ctx(), on);
+        } else if resp.clicked() && player.has_frame() {
+            player.toggle_pause();
+        }
+
+        match player.status.clone() {
+            Status::Idle => {
+                center_card(ui, rect, |ui| {
+                    ui.label(RichText::new("Paste a link to start watching").size(22.0).strong().color(Color32::WHITE));
+                    ui.label(
+                        RichText::new("Videos and livestreams play right here — hardware decoded, no browser.")
+                            .color(Color32::from_gray(170)),
+                    );
+                    if !self.settings.recent.is_empty() {
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("Recently watched").color(Color32::from_gray(150)).small());
+                        let mut clicked = None;
+                        for r in self.settings.recent.iter().take(6) {
+                            let label = format!("{}{}  —  {}", if r.live { "LIVE · " } else { "" }, r.title, r.channel);
+                            if ui.add(egui::Button::new(RichText::new(label).color(Color32::WHITE)).frame(false)).clicked() {
+                                clicked = Some(r.url.clone());
+                            }
+                        }
+                        if let Some(u) = clicked {
+                            self.link = u;
+                            self.play_link();
+                        }
+                    }
+                });
+                return;
+            }
+            Status::Resolving => {
+                center_card(ui, rect, |ui| {
+                    ui.add(egui::Spinner::new().size(36.0).color(pal.accent));
+                    ui.label(RichText::new("Finding streams…").color(Color32::WHITE));
+                });
+            }
+            Status::Error(e) => {
+                let mut retry = false;
+                center_card(ui, rect, |ui| {
+                    ui.label(RichText::new("Couldn't play this").size(18.0).strong().color(Color32::WHITE));
+                    ui.add(egui::Label::new(RichText::new(&e).color(Color32::from_gray(200))).wrap());
+                    if ui.add(egui::Button::new(RichText::new("Try again").color(pal.on_accent)).fill(pal.accent)).clicked() {
+                        retry = true;
+                    }
+                });
+                if retry {
+                    if let Some(u) = player.url.clone() {
+                        player.open(&u, None, None, &self.settings.playback);
+                    }
+                }
+                return;
+            }
+            Status::Buffering => {
+                let c = rect.center();
+                let r = Rect::from_center_size(c, Vec2::splat(56.0));
+                ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
+                    ui.add(egui::Spinner::new().size(48.0).color(Color32::WHITE));
+                });
+            }
+            _ => {}
+        }
+
+        // Remember what was watched.
+        if player.has_frame() {
+            if let (Some(info), Some(url)) = (&player.info, &player.url) {
+                if self.recorded_recent_for.as_deref() != Some(url) {
+                    self.recorded_recent_for = Some(url.clone());
+                    self.settings.recent.retain(|r| &r.url != url);
+                    self.settings.recent.insert(
+                        0,
+                        RecentItem { url: url.clone(), title: info.title.clone(), channel: info.author(), live: info.live() },
+                    );
+                    self.settings.recent.truncate(20);
+                }
+            }
+        }
+
+        if self.settings.show_stats {
+            stats_overlay(ui, rect, player, &pal);
+        }
+
+        let idle = self.last_pointer_move.elapsed().as_secs_f32() > 2.5;
+        let hovering = pos.map(|p| rect.contains(p)).unwrap_or(false);
+        let show_controls =
+            !idle && (hovering || self.fullscreen) || player.paused() || !matches!(player.status, Status::Playing) || self.seek_drag.is_some();
+        if show_controls {
+            self.controls(ui, rect, &pal);
+        } else if self.fullscreen && hovering {
+            ui.ctx().set_cursor_icon(CursorIcon::None);
+        }
+        if !idle {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+        }
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui, video: Rect, pal: &theme::Palette) {
+        let Ok(player) = &mut self.player else { return };
+        let h = 84.0;
+        let bar = Rect::from_min_max(egui::pos2(video.left(), video.bottom() - h), video.right_bottom());
+        // Soft gradient scrim.
+        let scrim = Rect::from_min_max(egui::pos2(bar.left(), bar.top() - 40.0), bar.max);
+        let mut mesh = egui::Mesh::default();
+        let (top, bot) = (Color32::TRANSPARENT, Color32::from_black_alpha(200));
+        mesh.colored_vertex(scrim.left_top(), top);
+        mesh.colored_vertex(scrim.right_top(), top);
+        mesh.colored_vertex(scrim.left_bottom(), bot);
+        mesh.colored_vertex(scrim.right_bottom(), bot);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(1, 2, 3);
+        ui.painter().add(egui::Shape::mesh(mesh));
+        let live = player.is_live();
+        let inner = bar.shrink2(Vec2::new(16.0, 10.0));
+
+        // Seek bar (VOD) — shows played and buffered ranges.
+        if !live && player.duration > 0.0 {
+            let track = Rect::from_min_size(inner.left_top() + Vec2::new(0.0, 4.0), Vec2::new(inner.width(), 16.0));
+            let resp = ui.interact(track, egui::Id::unique("seek"), Sense::click_and_drag());
+            let dur = player.duration;
+            let frac_at = |x: f32| ((x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
+            if let Some(pp) = resp.interact_pointer_pos() {
+                if resp.dragged() || resp.drag_started() {
+                    self.seek_drag = Some(frac_at(pp.x) * dur);
+                }
+            }
+            if resp.drag_stopped() || resp.clicked() {
+                let t = self.seek_drag.take().or(resp.interact_pointer_pos().map(|p| frac_at(p.x) * dur));
+                if let Some(t) = t {
+                    player.seek_abs(t);
+                }
+            }
+            let pos = self.seek_drag.unwrap_or(player.time_pos);
+            let line_h = if resp.hovered() || self.seek_drag.is_some() { 6.0 } else { 4.0 };
+            let line = Rect::from_center_size(track.center(), Vec2::new(track.width(), line_h));
+            let p = ui.painter();
+            p.rect_filled(line, CornerRadius::same(3), Color32::from_white_alpha(50));
+            let buf_end = ((player.time_pos + player.stats.buffer_s) / dur).clamp(0.0, 1.0) as f32;
+            p.rect_filled(
+                Rect::from_min_max(line.left_top(), egui::pos2(line.left() + line.width() * buf_end, line.bottom())),
+                CornerRadius::same(3),
+                Color32::from_white_alpha(90),
+            );
+            let played = (pos / dur).clamp(0.0, 1.0) as f32;
+            let px = line.left() + line.width() * played;
+            p.rect_filled(Rect::from_min_max(line.left_top(), egui::pos2(px, line.bottom())), CornerRadius::same(3), pal.accent);
+            p.circle_filled(egui::pos2(px, line.center().y), line_h + 1.5, pal.accent);
+            if let Some(hp) = resp.hover_pos() {
+                let t = frac_at(hp.x) * dur;
+                p.text(
+                    egui::pos2(hp.x, track.top() - 6.0),
+                    Align2::CENTER_BOTTOM,
+                    fmt_time(t),
+                    FontId::proportional(12.0),
+                    Color32::WHITE,
+                );
+            }
+        }
+
+        let row = Rect::from_min_max(egui::pos2(inner.left(), inner.bottom() - 34.0), inner.right_bottom());
+        let mut reload_live = false;
+        let mut new_quality: Option<Option<Quality>> = None;
+        let mut toggle_fs = false;
+        ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.visuals_mut().override_text_color = Some(Color32::WHITE);
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            let paused = player.paused();
+            if icons::button(ui, if paused { Icon::Play } else { Icon::Pause }, 22.0, Color32::WHITE).clicked() {
+                player.toggle_pause();
+            }
+            let pb = &mut self.settings.playback;
+            let vi = if pb.muted || pb.volume == 0.0 { Icon::Muted } else { Icon::Volume };
+            if icons::button(ui, vi, 20.0, Color32::WHITE).clicked() {
+                pb.muted = !pb.muted;
+                player.set_muted(pb.muted);
+            }
+            let vs = ui.add_sized([90.0, 18.0], egui::Slider::new(&mut pb.volume, 0.0..=130.0).show_value(false));
+            if vs.changed() {
+                player.set_volume(pb.volume);
+                if pb.muted {
+                    pb.muted = false;
+                    player.set_muted(false);
+                }
+            }
+            ui.add_space(8.0);
+            if live {
+                live_pill(ui, pal.danger);
+                let behind = self.settings.playback.live_delay;
+                let go_live = ui
+                    .add(egui::Button::new(RichText::new(format!("{} behind", behind.short())).color(Color32::from_gray(220))).frame(false))
+                    .on_hover_text("Click to rejoin the stream at your chosen delay");
+                if go_live.clicked() {
+                    reload_live = true;
+                }
+            } else if player.duration > 0.0 {
+                ui.label(
+                    RichText::new(format!("{} / {}", fmt_time(player.time_pos), fmt_time(player.duration)))
+                        .color(Color32::from_gray(220)),
+                );
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let fi = if self.fullscreen { Icon::ExitFullscreen } else { Icon::Fullscreen };
+                if icons::button(ui, fi, 20.0, Color32::WHITE).on_hover_text("Fullscreen (F)").clicked() {
+                    toggle_fs = true;
+                }
+                // Quality
+                let cur = player.selection.as_ref().map(|s| s.quality.to_string()).unwrap_or_else(|| "Auto".into());
+                let qualities = player.info.as_ref().map(|i| i.qualities()).unwrap_or_default();
+                ui.menu_button(RichText::new(format!("{cur}")).color(Color32::WHITE).strong(), |ui| {
+                    ui.label(RichText::new("Quality").strong());
+                    if ui.button(format!("Auto (up to {}p)", self.settings.playback.max_height)).clicked() {
+                        new_quality = Some(None);
+                        ui.close();
+                    }
+                    for q in &qualities {
+                        let selected = player.selection.as_ref().map(|s| s.quality == *q).unwrap_or(false);
+                        if ui.selectable_label(selected, q.to_string()).clicked() {
+                            new_quality = Some(Some(*q));
+                            ui.close();
+                        }
+                    }
+                });
+                if live {
+                    ui.menu_button(RichText::new("Live delay").color(Color32::WHITE), |ui| {
+                        ui.label(RichText::new("Play behind live").strong());
+                        ui.label(RichText::new("More delay = bigger buffer = fewer stalls").small());
+                        for d in LiveDelay::CHOICES {
+                            if ui.selectable_label(self.settings.playback.live_delay == d, d.label()).clicked() {
+                                self.settings.playback.live_delay = d;
+                                reload_live = true;
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            });
+        });
+        if toggle_fs {
+            let on = !self.fullscreen;
+            set_fs(&mut self.fullscreen, ui.ctx(), on);
+        }
+        if let Some(q) = new_quality {
+            player.set_quality(q, &self.settings.playback);
+        }
+        if reload_live {
+            player.reload_live(&self.settings.playback);
+        }
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_settings;
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(380.0)
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 64.0))
+            .show(ctx, |ui| {
+                ui.heading("Appearance");
+                ui.horizontal(|ui| {
+                    for (m, l) in [(ThemeMode::System, "System"), (ThemeMode::Dark, "Dark"), (ThemeMode::Light, "Light")] {
+                        ui.selectable_value(&mut self.settings.theme, m, l);
+                    }
+                });
+                ui.label("Accent");
+                ui.horizontal_wrapped(|ui| {
+                    for (name, c) in ACCENTS {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                        let col = Color32::from_rgb(c[0], c[1], c[2]);
+                        ui.painter().circle_filled(r.center(), 11.0, col);
+                        if self.settings.accent == c {
+                            ui.painter().circle_stroke(r.center(), 13.0, Stroke::new(2.0, ui.visuals().text_color()));
+                        }
+                        if resp.on_hover_text(name).clicked() {
+                            self.settings.accent = c;
+                        }
+                    }
+                    egui::color_picker::color_edit_button_srgb(ui, &mut self.settings.accent).on_hover_text("Custom color");
+                });
+                ui.separator();
+                ui.heading("Playback");
+                let pb = &mut self.settings.playback;
+                egui::Grid::new("pbgrid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("Default max quality");
+                    egui::ComboBox::from_id_salt("maxq").selected_text(format!("{}p", pb.max_height)).show_ui(ui, |ui| {
+                        for h in [2160, 1440, 1080, 720, 480, 360] {
+                            ui.selectable_value(&mut pb.max_height, h, format!("{h}p"));
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Livestream delay");
+                    egui::ComboBox::from_id_salt("delay").selected_text(pb.live_delay.label()).show_ui(ui, |ui| {
+                        for d in LiveDelay::CHOICES {
+                            ui.selectable_value(&mut pb.live_delay, d, d.label());
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Resume after stall at").on_hover_text("Seconds of buffer to collect before resuming after a stall");
+                    if ui.add(egui::Slider::new(&mut pb.resume_buffer_s, 0.5..=10.0).suffix(" s")).changed() {
+                        if let Ok(p) = &self.player {
+                            p.set_resume_buffer(pb.resume_buffer_s);
+                        }
+                    }
+                    ui.end_row();
+                    ui.label("Hardware decoding");
+                    let before = pb.hwdec.clone();
+                    egui::ComboBox::from_id_salt("hwdec").selected_text(hwdec_label(&pb.hwdec)).show_ui(ui, |ui| {
+                        for h in ["auto-safe", "auto-copy-safe", "d3d11va", "nvdec", "no"] {
+                            ui.selectable_value(&mut pb.hwdec, h.to_string(), hwdec_label(h));
+                        }
+                    });
+                    if pb.hwdec != before {
+                        if let Ok(p) = &self.player {
+                            p.set_hwdec(&pb.hwdec);
+                        }
+                    }
+                    ui.end_row();
+                });
+                ui.separator();
+                ui.heading("About");
+                ui.label(format!("Watchwell {}", env!("CARGO_PKG_VERSION")));
+                let dir = crate::metrics::data_dir();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Data & playback reports: {}", dir.display())).small());
+                });
+            });
+        self.show_settings = open;
+    }
+}
+
+impl eframe::App for WatchwellApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.applied_theme != Some((self.settings.theme, self.settings.accent)) {
+            theme::apply(&ctx, self.settings.theme, self.settings.accent);
+            self.applied_theme = Some((self.settings.theme, self.settings.accent));
+        }
+        if let Ok(p) = &mut self.player {
+            p.update(&self.settings.playback);
+        }
+        self.handle_keys(&ctx);
+        if let Ok(p) = &self.player {
+            let title = match &p.info {
+                Some(i) if p.has_media() => format!("{} — Watchwell", i.title),
+                _ => "Watchwell".into(),
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+
+        if !self.fullscreen {
+            self.top_bar(ui);
+            self.info_strip(ui);
+        }
+        egui::CentralPanel::no_frame().show(ui, |ui| self.video_area(ui));
+        if self.show_settings {
+            self.settings_window(&ctx);
+        }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, "settings", &self.settings);
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Ok(p) = &mut self.player {
+            p.shutdown(gl);
+        }
+    }
+}
+
+fn set_fs(flag: &mut bool, ctx: &egui::Context, on: bool) {
+    *flag = on;
+    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+}
+
+fn hwdec_label(h: &str) -> &'static str {
+    match h {
+        "auto-safe" => "Auto (zero-copy when possible)",
+        "auto-copy-safe" => "Auto (copy-back)",
+        "d3d11va" => "D3D11VA",
+        "nvdec" => "NVDEC (NVIDIA)",
+        "no" => "Off (software)",
+        _ => "Custom",
+    }
+}
+
+fn live_pill(ui: &mut egui::Ui, red: Color32) {
+    let galley = ui.painter().layout_no_wrap("LIVE".into(), FontId::proportional(11.0), Color32::WHITE);
+    let size = galley.size() + Vec2::new(14.0, 6.0);
+    let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(r, CornerRadius::same(4), red);
+    ui.painter().galley(r.center() - galley.size() / 2.0, galley, Color32::WHITE);
+}
+
+fn center_card(ui: &mut egui::Ui, area: Rect, add: impl FnOnce(&mut egui::Ui)) {
+    let w = (area.width() - 40.0).clamp(200.0, 520.0);
+    let r = Rect::from_center_size(area.center(), Vec2::new(w, area.height().min(420.0)));
+    ui.scope_builder(UiBuilder::new().max_rect(r).layout(Layout::top_down(Align::Center).with_main_align(Align::Center)), |ui| {
+        add(ui)
+    });
+}
+
+fn stats_overlay(ui: &mut egui::Ui, video: Rect, p: &Player, pal: &theme::Palette) {
+    let s = &p.stats;
+    let r = Rect::from_min_size(video.left_top() + Vec2::new(14.0, 14.0), Vec2::new(300.0, 0.0));
+    let health = if s.buffer_s >= 8.0 {
+        ("Healthy", pal.ok)
+    } else if s.buffer_s >= 3.0 {
+        ("OK", pal.warn)
+    } else {
+        ("Low", pal.danger)
+    };
+    egui::Area::new(egui::Id::unique("stats"))
+        .fixed_pos(r.min)
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(Color32::from_black_alpha(185))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(276.0);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.spacing_mut().interact_size.y = 16.0;
+                    let row = |ui: &mut egui::Ui, k: &str, v: String| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(k).color(Color32::from_gray(160)).monospace().size(12.0));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(v).color(Color32::WHITE).monospace().size(12.0));
+                            });
+                        });
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Buffer").color(Color32::WHITE).strong());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(format!("{:.1} s  {}", s.buffer_s, health.0)).color(health.1).strong());
+                        });
+                    });
+                    // Buffer bar (30 s full scale).
+                    let (br, _) = ui.allocate_exact_size(Vec2::new(276.0, 6.0), Sense::hover());
+                    ui.painter().rect_filled(br, CornerRadius::same(3), Color32::from_white_alpha(30));
+                    let f = (s.buffer_s / 30.0).clamp(0.0, 1.0) as f32;
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(br.min, Vec2::new(br.width() * f, br.height())),
+                        CornerRadius::same(3),
+                        health.1,
+                    );
+                    ui.add_space(4.0);
+                    let hw = if s.hwdec.is_empty() || s.hwdec == "no" { "software".to_string() } else { s.hwdec.clone() };
+                    row(ui, "Decoder", format!("{} · {}", hw, s.video_codec));
+                    row(ui, "Video", format!("{}×{} @ {:.2} fps", s.width, s.height, s.fps));
+                    if let Some(sel) = &p.selection {
+                        row(ui, "Stream", format!("{} (itag {})", sel.quality, sel.video.format_id));
+                    }
+                    row(ui, "Dropped", format!("{} output · {} decoder", s.dropped, s.decoder_dropped));
+                    row(ui, "Stalls", format!("{} ({:.1} s)", s.stalls, s.stalled_s));
+                    row(ui, "Download", format!("{:.1} Mbit/s", s.cache_speed_bps * 8.0 / 1e6));
+                    if p.is_live() {
+                        row(
+                            ui,
+                            "Live segs",
+                            s.live_segment_s.map(|t| format!("{t:.0} s target")).unwrap_or_else(|| "unknown".into()),
+                        );
+                    }
+                    row(
+                        ui,
+                        "Startup",
+                        format!(
+                            "{} total · {} resolve",
+                            s.first_frame_ms.map(|m| format!("{:.2} s", m as f64 / 1000.0)).unwrap_or("—".into()),
+                            format!("{:.2} s", s.extract_ms as f64 / 1000.0)
+                        ),
+                    );
+                    row(
+                        ui,
+                        "Memory",
+                        format!("{:.0} MB ws · {:.0} MB priv", s.working_set as f64 / 1048576.0, s.private_bytes as f64 / 1048576.0),
+                    );
+                });
+        });
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+}
+
+fn fmt_time(t: f64) -> String {
+    let t = t.max(0.0) as u64;
+    let (h, m, s) = (t / 3600, (t / 60) % 60, t % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn compact(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1000..=999_999 => format!("{:.1}K", n as f64 / 1e3),
+        1_000_000..=999_999_999 => format!("{:.1}M", n as f64 / 1e6),
+        _ => format!("{:.1}B", n as f64 / 1e9),
+    }
+}
