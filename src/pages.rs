@@ -119,7 +119,7 @@ pub fn video_grid(ui: &mut egui::Ui, cards: &[VideoCard], pal: &Palette) -> Opti
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for c in row {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, thumb_h + 74.0), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, thumb_h + 70.0), Sense::click());
                 if !ui.is_rect_visible(rect) {
                     continue;
                 }
@@ -131,7 +131,7 @@ pub fn video_grid(ui: &mut egui::Ui, cards: &[VideoCard], pal: &Palette) -> Opti
                 }
                 badge(ui, thumb, c, pal);
                 let text_rect = Rect::from_min_max(thumb.left_bottom() + Vec2::new(2.0, 9.0), rect.right_bottom());
-                ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::top_down(Align::Min)), |ui| {
+                crate::theme::place(ui, egui::UiBuilder::new().max_rect(text_rect).layout(Layout::top_down(Align::Min)), |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let title_col = if resp.hovered() { pal.accent } else { pal.text };
                     ui.add(egui::Label::new(RichText::new(&c.title).strong().size(14.5).color(title_col)).truncate().selectable(false));
@@ -172,7 +172,7 @@ pub fn video_list(ui: &mut egui::Ui, cards: &[VideoCard], pal: &Palette, thumb_w
         paint_thumb(ui, &c.thumb(), thumb, 8);
         badge(ui, thumb, c, pal);
         let text = Rect::from_min_max(egui::pos2(thumb.right() + 10.0, thumb.top()), rect.right_bottom());
-        ui.scope_builder(egui::UiBuilder::new().max_rect(text).layout(Layout::top_down(Align::Min)), |ui| {
+        crate::theme::place(ui, egui::UiBuilder::new().max_rect(text).layout(Layout::top_down(Align::Min)), |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.add(egui::Label::new(RichText::new(&c.title).strong().size(13.5)).wrap_mode(egui::TextWrapMode::Truncate).selectable(false));
             if let Some(cc) = channel_label(ui, c, pal, 12.5) {
@@ -654,46 +654,35 @@ impl WatchwellApp {
                     });
                 });
                 ui.separator();
-                if !self.account.signed_in() {
-                    ui.label(RichText::new("Sign in to read and send live chat.").color(pal.muted));
-                    ui.label(
-                        RichText::new("Chat uses YouTube's official API, which requires a signed-in account.")
-                            .color(pal.muted)
-                            .small(),
-                    );
-                    return;
-                }
-                let chat = &mut self.account.chat;
-                if chat.resolved && chat.chat_id.is_none() && chat.error.is_none() {
+                let chat = &self.browse.chat;
+                if chat.unavailable && chat.items.is_empty() {
                     ui.label(RichText::new("Chat is off or unavailable for this stream.").color(pal.muted));
                     return;
                 }
-                if let Some(e) = &chat.error {
-                    ui.colored_label(pal.danger, e);
-                }
-                let input_h = 44.0;
-                let list_h = (ui.available_height() - input_h - 26.0).max(80.0);
+                let input_h = if self.account.signed_in() { 40.0 } else { 26.0 };
+                let list_h = (ui.available_height() - input_h).max(80.0);
                 egui::ScrollArea::vertical()
+                    .id_salt("chat-list")
                     .max_height(list_h)
                     .auto_shrink(false)
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        if chat.messages.is_empty() {
-                            ui.label(RichText::new(if chat.chat_id.is_some() { "Waiting for messages…" } else { "Connecting…" }).color(pal.muted));
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        if chat.items.is_empty() {
+                            ui.label(RichText::new(if chat.error.is_some() { "Reconnecting to chat…" } else { "Connecting to chat…" }).color(pal.muted));
                         }
-                        for m in &chat.messages {
-                            let name_col = if m.is_owner {
+                        for m in &chat.items {
+                            let name_col = if m.owner {
                                 pal.warn
-                            } else if m.is_mod {
+                            } else if m.moderator {
                                 Color32::from_rgb(94, 132, 241)
-                            } else if m.is_member {
+                            } else if m.member {
                                 pal.ok
                             } else {
                                 pal.muted
                             };
-                            let frame = if m.super_chat.is_some() {
-                                egui::Frame::new().fill(pal.accent.gamma_multiply(0.2)).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::same(6))
+                            let frame = if m.amount.is_some() {
+                                egui::Frame::new().fill(pal.accent.gamma_multiply(0.22)).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::same(6))
                             } else {
                                 egui::Frame::new()
                             };
@@ -702,7 +691,7 @@ impl WatchwellApp {
                                 job.wrap.max_width = ui.available_width();
                                 let f = egui::FontId::proportional(13.5);
                                 job.append(&format!("{}  ", m.author), 0.0, egui::TextFormat { font_id: f.clone(), color: name_col, ..Default::default() });
-                                if let Some(a) = &m.super_chat {
+                                if let Some(a) = &m.amount {
                                     job.append(&format!("{a}  "), 0.0, egui::TextFormat { font_id: f.clone(), color: pal.accent, ..Default::default() });
                                 }
                                 job.append(&m.text, 0.0, egui::TextFormat { font_id: f, color: pal.text, ..Default::default() });
@@ -711,34 +700,32 @@ impl WatchwellApp {
                         }
                     });
                 ui.add_space(4.0);
-                let can_send = !chat.sending && chat.chat_id.is_some();
+                if !self.account.signed_in() {
+                    ui.label(RichText::new("Sign in to chat").color(pal.muted).small());
+                    return;
+                }
+                let achat = &mut self.account.chat;
+                let can_send = !achat.sending && achat.chat_id.is_some();
                 let mut do_send = false;
                 ui.horizontal(|ui| {
                     let r = ui.add(
-                        egui::TextEdit::singleline(&mut chat.input)
-                            .hint_text("Say something…")
+                        egui::TextEdit::singleline(&mut achat.input)
+                            .hint_text("Chat…")
                             .desired_width(ui.available_width() - 64.0)
                             .char_limit(200),
                     );
                     let send = ui.add_enabled(can_send, egui::Button::new("Send"));
                     do_send = send.clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                 });
+                if let Some(e) = &self.account.chat.error {
+                    ui.label(RichText::new(e).color(pal.danger).small());
+                }
                 if do_send {
                     self.account.send_chat();
-                }
-                let chat = &self.account.chat;
-                if let Some(st) = chat.started {
-                    let hrs = st.elapsed().as_secs_f64() / 3600.0;
-                    let per_hr = if hrs > 0.01 { chat.calls as f64 * 5.0 / hrs } else { 0.0 };
-                    ui.label(
-                        RichText::new(format!("API use: {} units this session (~{:.0}/h of 10,000/day)", chat.calls * 5, per_hr))
-                            .color(pal.muted)
-                            .small(),
-                    );
+                    self.browse.chat_poll_soon();
                 }
             });
     }
-
 
     pub(crate) fn account_settings(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         ui.heading("Account");

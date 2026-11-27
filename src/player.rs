@@ -253,6 +253,11 @@ pub struct Player {
     play_started: Option<Instant>,
     retries: u32,
     pub last_error_log: Vec<String>,
+    /// Whether we already retried this item through mpv's own yt-dlp integration.
+    fallback_tried: bool,
+    /// True when the current item is playing via mpv's yt-dlp hook.
+    pub via_hook: bool,
+    pub extract_warnings: Vec<String>,
 }
 
 unsafe extern "C" fn wakeup(d: *mut std::ffi::c_void) {
@@ -290,6 +295,13 @@ impl Player {
             }
         }
         mpv.set_option("hwdec", &prefs.hwdec).ok();
+        // mpv's own yt-dlp integration is kept as a fallback path (used via ytdl:// only).
+        mpv.set_option("ytdl", "yes").ok();
+        let mut sopts = vec!["ytdl_hook-exclude=googlevideo|127%.0%.0%.1".to_string()];
+        if let Some(y) = extract::ytdlp_path() {
+            sopts.push(format!("ytdl_hook-ytdl_path={}", y.display()));
+        }
+        mpv.set_option("script-opts", &sopts.join(",")).ok();
         // Extra mpv options for troubleshooting, e.g. WATCHWELL_MPVOPTS="gpu-debug=yes;dscale=bilinear"
         if let Ok(extra) = std::env::var("WATCHWELL_MPVOPTS") {
             for kv in extra.split(';').filter(|s| !s.is_empty()) {
@@ -353,6 +365,9 @@ impl Player {
             play_started: None,
             retries: 0,
             last_error_log: vec![],
+            fallback_tried: false,
+            via_hook: false,
+            extract_warnings: vec![],
         })
     }
 
@@ -386,6 +401,9 @@ impl Player {
             self.info = None;
             self.retries = 0;
         }
+        self.fallback_tried = false;
+        self.via_hook = false;
+        self.extract_warnings.clear();
         self.stats = Stats::default();
         self.first_frame = false;
         self.last_error_log.clear();
@@ -414,15 +432,26 @@ impl Player {
         let sel = match info.select(want, prefs.max_height) {
             Ok(s) => s,
             Err(e) => {
-                self.status = Status::Error(e.to_string());
+                log::warn!("format selection failed ({e}); trying mpv's yt-dlp path");
                 self.info = Some(info);
+                if !self.play_via_hook(None, prefs) {
+                    self.status = Status::Error(self.error_text(&e.to_string()));
+                }
                 return;
             }
         };
+        self.via_hook = false;
         let live = info.live();
         let m = &self.mpv;
         if let Some(ua) = sel.video.http_headers.get("User-Agent") {
             m.set_prop("user-agent", ua).ok();
+        }
+        // Send the same request headers yt-dlp used (some clients' URLs require them).
+        m.command(&["change-list", "http-header-fields", "clr", ""]).ok();
+        for (k, v) in &sel.video.http_headers {
+            if k != "User-Agent" {
+                m.command(&["change-list", "http-header-fields", "append", &format!("{k}: {v}")]).ok();
+            }
         }
         if live {
             let seg = td.unwrap_or(5.0).max(0.5);
@@ -464,6 +493,63 @@ impl Player {
         });
         self.selection = Some(sel);
         self.info = Some(info);
+    }
+
+    /// Error text with the most useful technical detail (mpv/yt-dlp) appended.
+    fn error_text(&self, head: &str) -> String {
+        let mut lines = vec![head.to_string()];
+        for l in self.last_error_log.iter().rev().take(2).rev() {
+            lines.push(format!("mpv: {l}"));
+        }
+        for w in self.extract_warnings.iter().rev().take(2).rev() {
+            lines.push(format!("yt-dlp: {w}"));
+        }
+        lines.join("\n")
+    }
+
+    /// Retry the current URL through mpv's built-in yt-dlp integration, which handles
+    /// fragmented/DASH formats, cookies and headers itself. Returns false if not applicable.
+    fn play_via_hook(&mut self, sel: Option<Selection>, prefs: &PlaybackPrefs) -> bool {
+        let Some(url) = self.url.clone() else { return false };
+        if self.fallback_tried || !(url.contains("youtube.com") || url.contains("youtu.be")) {
+            return false;
+        }
+        self.fallback_tried = true;
+        self.via_hook = true;
+        let h = prefs.max_height;
+        let fmt = match &sel {
+            Some(s) => match &s.audio {
+                Some(a) => format!("{}+{}/bestvideo[height<=?{h}]+bestaudio/best[height<=?{h}]/best", s.video.format_id, a.format_id),
+                None => format!("{}/best[height<=?{h}]/best", s.video.format_id),
+            },
+            None => format!("bestvideo[height<=?{h}]+bestaudio/best[height<=?{h}]/best"),
+        };
+        let mut raw = vec![];
+        if let Some(d) = extract::deno_path() {
+            raw.push(format!("js-runtimes=deno:{}", d.display()));
+        }
+        if let Some(b) = &prefs.cookies_browser {
+            raw.push(format!("cookies-from-browser={b}"));
+        }
+        let m = &self.mpv;
+        m.set_prop("ytdl-format", &fmt).ok();
+        m.set_prop("ytdl-raw-options", &raw.join(",")).ok();
+        m.command(&["change-list", "audio-files", "clr", ""]).ok();
+        m.command(&["change-list", "http-header-fields", "clr", ""]).ok();
+        if self.is_live() {
+            let n = match prefs.live_delay {
+                LiveDelay::Edge => 1,
+                d => ((d.secs() / self.stats.live_segment_s.unwrap_or(5.0)).ceil() as i64).max(2),
+            };
+            m.set_prop("demuxer-lavf-o", &format!("live_start_index=-{n},seg_max_retry=5")).ok();
+        }
+        self.last_error_log.clear();
+        if m.command(&["loadfile", &format!("ytdl://{url}"), "replace"]).is_err() {
+            return false;
+        }
+        self.loaded_at = Some(Instant::now());
+        self.status = Status::Buffering;
+        true
     }
 
     pub fn is_live(&self) -> bool {
@@ -557,6 +643,7 @@ impl Player {
             match done.result {
                 Ok((ex, td)) => {
                     self.stats.extract_ms = ex.took.as_millis() as u64;
+                    self.extract_warnings = ex.warnings.clone();
                     let (want, start) = p.as_ref().map(|p| (p.want, p.start)).unwrap_or((None, None));
                     self.start_playback(ex.info, want, start, td, prefs);
                 }
@@ -598,13 +685,11 @@ impl Player {
                                 let q = self.selection.as_ref().map(|s| s.quality);
                                 self.open_inner(&url, q, None, prefs, r);
                             }
+                        } else if reason == mpv::END_FILE_ERROR && !self.first_frame && !self.fallback_tried && self.play_via_hook(self.selection.clone(), prefs) {
+                            log::warn!("direct stream failed ({:?}); retrying through mpv's yt-dlp path", error);
                         } else if reason == mpv::END_FILE_ERROR {
-                            let detail = self.last_error_log.last().cloned().unwrap_or_default();
-                            self.status = Status::Error(format!(
-                                "Playback failed: {}{}",
-                                error.unwrap_or_default(),
-                                if detail.is_empty() { String::new() } else { format!(" — {detail}") }
-                            ));
+                            let msg = format!("Playback failed: {}", error.unwrap_or_default());
+                            self.status = Status::Error(self.error_text(&msg));
                             self.finish_report("error");
                         } else {
                             self.status = Status::Ended;

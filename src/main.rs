@@ -93,6 +93,45 @@ fn probe() {
         }
         Err(e) => out("watch_next", serde_json::json!({"error": e.to_string()})),
     }
+    // Live chat on the first live stream from the Live destination.
+    let live_id = innertube::browse_shelves(innertube::DESTINATIONS[0].1)
+        .ok()
+        .and_then(|sh| sh.into_iter().flat_map(|s| s.videos).find(|v| v.live))
+        .map(|v| v.id);
+    match live_id.as_deref().map(innertube::watch_next) {
+        Some(Ok(w)) => match w.live_chat_token {
+            Some(t) => match innertube::live_chat(&t) {
+                Ok((items, next, wait)) => {
+                    let second = next.as_deref().map(|n| {
+                        std::thread::sleep(std::time::Duration::from_millis(wait.min(5000)));
+                        innertube::live_chat(n).map(|(i, n2, _)| (i.len(), n2.is_some())).map_err(|e| e.to_string())
+                    });
+                    out("live_chat", serde_json::json!({"video": live_id, "items": items.len(), "next": next.is_some(), "wait_ms": wait,
+                        "sample": items.iter().take(3).map(|i| format!("{}: {}", i.author, i.text)).collect::<Vec<_>>(),
+                        "second_poll": format!("{second:?}")}))
+                }
+                Err(e) => out("live_chat", serde_json::json!({"video": live_id, "error": e.to_string()})),
+            },
+            None => out("live_chat", serde_json::json!({"video": live_id, "error": "no live_chat_token"})),
+        },
+        Some(Err(e)) => out("live_chat", serde_json::json!({"error": e.to_string()})),
+        None => out("live_chat", serde_json::json!({"error": "no live video found"})),
+    }
+    // yt-dlp format listings (CI IPs are often bot-checked; informational).
+    for u in ["https://www.youtube.com/watch?v=aqz-KE-bpKQ".to_string(), live_id.map(|i| format!("https://www.youtube.com/watch?v={i}")).unwrap_or_default()] {
+        if u.is_empty() {
+            continue;
+        }
+        match extract::extract(&u, None) {
+            Ok(ex) => {
+                let sel = ex.info.select(None, 1080);
+                out("yt-dlp", serde_json::json!({"url": u, "live": ex.info.live(), "formats": ex.info.formats.len(), "warnings": ex.warnings,
+                    "selected": sel.as_ref().map(|s| format!("{} {} + {:?}", s.video.format_id, s.video.protocol, s.audio.as_ref().map(|a| a.format_id.clone()))).map_err(|e| e.to_string()),
+                    "took_ms": ex.took.as_millis() as u64}))
+            }
+            Err(e) => out("yt-dlp", serde_json::json!({"url": u, "error": e.to_string()})),
+        }
+    }
     match youtube::channel_tab("UCBR8-60-B28hp2BmDPdntcQ", "videos") {
         Ok(c) => out("channel", serde_json::json!({"title": c.title, "followers": c.followers, "avatar": c.avatar.is_some(), "banner": c.banner.is_some(), "videos": c.videos.len()})),
         Err(e) => out("channel", serde_json::json!({"error": e.to_string()})),
@@ -137,7 +176,7 @@ fn main() {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Watchwell")
             .with_app_id("watchwell")
-            .with_inner_size([1280.0, 800.0])
+            .with_inner_size([1600.0, 960.0])
             .with_min_inner_size([640.0, 420.0])
             .with_icon(icon()),
         renderer: eframe::Renderer::Glow,

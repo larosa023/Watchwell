@@ -228,6 +228,7 @@ pub struct WatchExtras {
     pub date_text: Option<String>,
     pub comments_token: Option<String>,
     pub comment_count: Option<String>,
+    pub live_chat_token: Option<String>,
 }
 
 pub fn watch_next(video_id: &str) -> Result<WatchExtras> {
@@ -262,6 +263,11 @@ pub fn watch_next(video_id: &str) -> Result<WatchExtras> {
             }
         }
     }
+    ex.live_chat_token = twocol
+        .pointer("/conversationBar/liveChatRenderer/continuations")
+        .and_then(|c| c.as_array())
+        .and_then(|c| c.iter().find_map(|x| x.pointer("/reloadContinuationData/continuation").and_then(|t| t.as_str())))
+        .map(String::from);
     // Comment count shows up in the engagement panel header.
     if let Some(panels) = v.get("engagementPanels").and_then(|x| x.as_array()) {
         for p in panels {
@@ -362,6 +368,77 @@ pub fn comments(token: &str) -> Result<(Vec<Comment>, Option<String>)> {
         }
     }
     Ok((out, next))
+}
+
+#[derive(Clone, Debug)]
+pub struct ChatItem {
+    pub id: String,
+    pub author: String,
+    pub text: String,
+    pub amount: Option<String>,
+    pub owner: bool,
+    pub moderator: bool,
+    pub member: bool,
+}
+
+/// One poll of YouTube's web live chat. Returns new items, the next token and the wait (ms).
+pub fn live_chat(token: &str) -> Result<(Vec<ChatItem>, Option<String>, u64)> {
+    let v = post("live_chat/get_live_chat", json!({ "continuation": token }))?;
+    let lc = v.pointer("/continuationContents/liveChatContinuation").ok_or_else(|| anyhow!("live chat ended or unavailable"))?;
+    let mut items = vec![];
+    for a in lc.get("actions").and_then(|x| x.as_array()).cloned().unwrap_or_default() {
+        let Some(item) = a.pointer("/addChatItemAction/item") else { continue };
+        let (r, amount) = if let Some(r) = item.get("liveChatTextMessageRenderer") {
+            (r, None)
+        } else if let Some(r) = item.get("liveChatPaidMessageRenderer") {
+            (r, Some(txt(r.get("purchaseAmountText").unwrap_or(&Value::Null))))
+        } else {
+            continue;
+        };
+        let mut badges = vec![];
+        all_strings(r.get("authorBadges").unwrap_or(&Value::Null), &mut badges);
+        let has = |k: &str| badges.iter().any(|b| b.to_lowercase().contains(k));
+        // Emoji come through as runs with an "emoji" object; use their shortcut text.
+        let text = r
+            .pointer("/message/runs")
+            .and_then(|x| x.as_array())
+            .map(|runs| {
+                runs.iter()
+                    .map(|run| {
+                        run.get("text").and_then(|t| t.as_str()).map(String::from).unwrap_or_else(|| {
+                            run.pointer("/emoji/emojiId")
+                                .and_then(|e| e.as_str())
+                                .filter(|e| e.chars().count() <= 4)
+                                .map(String::from)
+                                .or_else(|| run.pointer("/emoji/shortcuts/0").and_then(|e| e.as_str()).map(String::from))
+                                .unwrap_or_default()
+                        })
+                    })
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        items.push(ChatItem {
+            id: r.get("id").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+            author: txt(r.get("authorName").unwrap_or(&Value::Null)),
+            text,
+            amount,
+            owner: has("owner"),
+            moderator: has("moderator"),
+            member: has("member"),
+        });
+    }
+    let next = lc.get("continuations").and_then(|c| c.as_array()).and_then(|c| c.first()).and_then(|c| {
+        c.as_object()?.values().find_map(|d| {
+            let tok = d.get("continuation")?.as_str()?.to_string();
+            let wait = d.get("timeoutMs").and_then(|t| t.as_u64()).unwrap_or(2000);
+            Some((tok, wait))
+        })
+    });
+    let (next, wait) = match next {
+        Some((t, w)) => (Some(t), w),
+        None => (None, 5000),
+    };
+    Ok((items, next, wait))
 }
 
 /// YouTube's built-in destination pages, used for the signed-out home feed.

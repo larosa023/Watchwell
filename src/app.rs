@@ -124,6 +124,7 @@ impl WatchwellApp {
         let initial_url = selftest.as_ref().map(|t| t.url.clone()).or(initial_url);
         theme::apply(&cc.egui_ctx, settings.theme, settings.accent);
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        theme::install_fonts(&cc.egui_ctx);
         let player = Player::new(cc, &settings.playback).map_err(|e| format!("{e:#}"));
         let account = crate::account::Account::new(&cc.egui_ctx, &settings.google);
         if let Ok(p) = &player {
@@ -490,30 +491,6 @@ impl WatchwellApp {
         }
     }
 
-    fn info_strip(&mut self, ui: &mut egui::Ui) {
-        let pal = theme::palette(theme::is_dark(ui.ctx()), self.settings.accent);
-        let Ok(p) = &self.player else { return };
-        let Some(info) = &p.info else { return };
-        egui::Panel::bottom("info")
-            .frame(egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin::symmetric(18, 12)))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if info.live() {
-                        live_pill(ui, pal.danger);
-                    }
-                    ui.label(RichText::new(&info.title).size(18.0).strong());
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(info.author()).color(pal.muted));
-                    if let Some(v) = info.concurrent_view_count.filter(|_| info.live()) {
-                        ui.label(RichText::new(format!("·  {} watching", compact(v))).color(pal.muted));
-                    } else if let Some(v) = info.view_count {
-                        ui.label(RichText::new(format!("·  {} views", compact(v))).color(pal.muted));
-                    }
-                });
-            });
-    }
-
     pub(crate) fn video_area(&mut self, ui: &mut egui::Ui) {
         let dark = theme::is_dark(ui.ctx());
         let pal = theme::palette(dark, self.settings.accent);
@@ -587,9 +564,14 @@ impl WatchwellApp {
                 center_card(ui, rect, |ui| {
                     ui.label(RichText::new("Couldn't play this").size(18.0).strong().color(Color32::WHITE));
                     ui.add(egui::Label::new(RichText::new(&e).color(Color32::from_gray(200))).wrap());
-                    if ui.add(egui::Button::new(RichText::new("Try again").color(pal.on_accent)).fill(pal.accent)).clicked() {
-                        retry = true;
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(RichText::new("Try again").color(pal.on_accent)).fill(pal.accent)).clicked() {
+                            retry = true;
+                        }
+                        if ui.button("Open log folder").clicked() {
+                            crate::net::open_browser(&crate::metrics::data_dir().display().to_string());
+                        }
+                    });
                 });
                 if retry {
                     if let Some(u) = player.url.clone() {
@@ -601,7 +583,7 @@ impl WatchwellApp {
             Status::Buffering => {
                 let c = rect.center();
                 let r = Rect::from_center_size(c, Vec2::splat(56.0));
-                ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
+                crate::theme::place(ui, UiBuilder::new().max_rect(r), |ui| {
                     ui.add(egui::Spinner::new().size(48.0).color(Color32::WHITE));
                 });
             }
@@ -714,7 +696,7 @@ impl WatchwellApp {
         let mut reload_live = false;
         let mut new_quality: Option<Option<Quality>> = None;
         let mut toggle_fs = false;
-        ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
+        crate::theme::place(ui, UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
             ui.visuals_mut().override_text_color = Some(Color32::WHITE);
             ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             let paused = player.paused();
@@ -942,14 +924,17 @@ impl eframe::App for WatchwellApp {
         }
 
         let pal = theme::palette(theme::is_dark(&ctx), self.settings.accent);
-        let (live, vid) = match &self.player {
-            Ok(p) if p.has_media() && p.is_live() => (true, p.info.as_ref().map(|i| i.id.clone())),
-            _ => (false, None),
-        };
-        self.account.chat_for(vid.as_deref());
+        let live = matches!(&self.player, Ok(p) if p.has_media() && p.is_live());
         let chat_visible = live && self.settings.show_chat && self.page == Page::Watch && !self.fullscreen;
-        self.account.update(chat_visible);
+        // Reading chat uses YouTube's web chat feed (no sign-in, no quota); the API is only
+        // used to look up the chat id for sending when signed in.
+        let live_id = if live { self.current_video_id() } else { None };
+        if self.account.signed_in() {
+            self.account.chat_for(live_id.as_deref());
+        }
+        self.account.update(false);
         self.browse.update();
+        self.browse.chat_tick(live_id.as_deref(), chat_visible);
         self.maybe_autoplay();
 
         // Nothing playing: the watch page falls back to Home, like YouTube.
@@ -1015,7 +1000,7 @@ fn live_pill(ui: &mut egui::Ui, red: Color32) {
 fn center_card(ui: &mut egui::Ui, area: Rect, add: impl FnOnce(&mut egui::Ui)) {
     let w = (area.width() - 40.0).clamp(200.0, 520.0);
     let r = Rect::from_center_size(area.center(), Vec2::new(w, area.height().min(420.0)));
-    ui.scope_builder(UiBuilder::new().max_rect(r).layout(Layout::top_down(Align::Center).with_main_align(Align::Center)), |ui| {
+    crate::theme::place(ui, UiBuilder::new().max_rect(r).layout(Layout::top_down(Align::Center).with_main_align(Align::Center)), |ui| {
         add(ui)
     });
 }

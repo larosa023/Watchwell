@@ -16,7 +16,6 @@ pub enum JobResult {
     Playlists(Result<Vec<Playlist>, String>),
     Items(String, Result<Vec<VideoCard>, String>),
     Liked(Result<Vec<VideoCard>, String>),
-    Search(u64, Result<Vec<VideoCard>, String>),
     ChatId(String, Result<Option<String>, String>),
     ChatPage(String, Result<youtube::ChatPage, String>),
     ChatSent(Result<(), String>),
@@ -69,9 +68,6 @@ pub struct Account {
     pub playlists: Loadable<Vec<Playlist>>,
     pub items: HashMap<String, Loadable<Vec<VideoCard>>>,
     pub liked: Loadable<Vec<VideoCard>>,
-    pub search: Loadable<Vec<VideoCard>>,
-    pub search_query: String,
-    search_seq: u64,
     pub chat: Chat,
     tx: Sender<JobResult>,
     rx: Receiver<JobResult>,
@@ -95,9 +91,6 @@ impl Account {
             playlists: Default::default(),
             items: HashMap::new(),
             liked: Default::default(),
-            search: Default::default(),
-            search_query: String::new(),
-            search_seq: 0,
             chat: Chat::default(),
             tx,
             rx,
@@ -188,18 +181,6 @@ impl Account {
         }
     }
 
-    pub fn run_search(&mut self, q: &str) {
-        let q = q.trim().to_string();
-        if q.is_empty() {
-            return;
-        }
-        self.search_query = q.clone();
-        self.search_seq += 1;
-        let seq = self.search_seq;
-        self.search.loading = true;
-        self.spawn(move || JobResult::Search(seq, youtube::search(&q, 40).map_err(|e| e.to_string())));
-    }
-
     /// Point live chat at a video (resets state when the video changes).
     pub fn chat_for(&mut self, video_id: Option<&str>) {
         let vid = video_id.unwrap_or("");
@@ -259,11 +240,6 @@ impl Account {
                 JobResult::Playlists(r) => self.playlists.set(r),
                 JobResult::Items(id, r) => self.items.entry(id).or_default().set(r),
                 JobResult::Liked(r) => self.liked.set(r),
-                JobResult::Search(seq, r) => {
-                    if seq == self.search_seq {
-                        self.search.set(r)
-                    }
-                }
                 JobResult::ChatId(v, r) => {
                     if v == self.chat.video_id {
                         self.chat.in_flight = false;

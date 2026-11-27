@@ -123,3 +123,50 @@ pub fn apply(ctx: &egui::Context, mode: ThemeMode, accent: [u8; 3]) {
 pub fn is_dark(ctx: &egui::Context) -> bool {
     ctx.global_style().visuals.dark_mode
 }
+
+/// Lay out `add` inside an explicit rect without advancing the parent's cursor
+/// (unlike `scope_builder`, which would push sibling widgets sideways).
+pub fn place<R>(ui: &mut egui::Ui, builder: egui::UiBuilder, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let mut child = ui.new_child(builder);
+    add(&mut child)
+}
+
+/// Use Windows' own UI fonts: Segoe UI for text, plus Symbol/Emoji/CJK fallbacks so
+/// titles with emoji, Japanese, Korean or Chinese characters render instead of boxes.
+pub fn install_fonts(ctx: &egui::Context) {
+    let dir = std::env::var_os("WINDIR").map(|w| std::path::PathBuf::from(w).join("Fonts"));
+    let Some(dir) = dir else { return };
+    let mut fonts = egui::FontDefinitions::default();
+    let mut added = vec![];
+    // (name, file, collection index)
+    for (name, file, index) in [
+        ("segoe", "segoeui.ttf", 0u32),
+        ("segoe-symbol", "seguisym.ttf", 0),
+        ("segoe-emoji", "seguiemj.ttf", 0),
+        ("yugothic", "YuGothM.ttc", 0),
+        ("malgun", "malgun.ttf", 0),
+    ] {
+        if let Ok(bytes) = std::fs::read(dir.join(file)) {
+            let mut data = egui::FontData::from_owned(bytes);
+            data.index = index;
+            fonts.font_data.insert(name.to_owned(), std::sync::Arc::new(data));
+            added.push(name);
+        }
+    }
+    if added.is_empty() {
+        return;
+    }
+    let prop = fonts.families.entry(egui::FontFamily::Proportional).or_default();
+    if added.contains(&"segoe") {
+        prop.insert(0, "segoe".to_owned());
+    }
+    for f in added.iter().filter(|f| **f != "segoe") {
+        prop.push((*f).to_owned());
+    }
+    let mono = fonts.families.entry(egui::FontFamily::Monospace).or_default();
+    for f in added.iter().filter(|f| **f != "segoe") {
+        mono.push((*f).to_owned());
+    }
+    ctx.set_fonts(fonts);
+    log::info!("fonts: {}", added.join(", "));
+}

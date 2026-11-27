@@ -46,14 +46,14 @@ impl WatchwellApp {
             let vid_h = (main_w * 9.0 / 16.0).min(area.height() * 0.74).max(200.0);
             let video_rect = Rect::from_min_size(area.min, vec2(main_w, vid_h));
 
-            ui.scope_builder(UiBuilder::new().max_rect(video_rect), |ui| {
+            crate::theme::place(ui, UiBuilder::new().max_rect(video_rect), |ui| {
                 ui.set_clip_rect(video_rect);
                 self.video_area(ui);
             });
 
             let info_rect = Rect::from_min_max(pos2(area.left(), video_rect.bottom() + 14.0), pos2(area.left() + main_w, area.bottom()));
             let mut click = None;
-            ui.scope_builder(UiBuilder::new().max_rect(info_rect).layout(Layout::top_down(Align::Min)), |ui| {
+            crate::theme::place(ui, UiBuilder::new().max_rect(info_rect).layout(Layout::top_down(Align::Min)), |ui| {
                 egui::ScrollArea::vertical().id_salt("watch-info").auto_shrink(false).show(ui, |ui| {
                     ui.set_width(info_rect.width() - 14.0);
                     if let Some(c) = self.watch_info(ui, &pal, live) {
@@ -70,11 +70,11 @@ impl WatchwellApp {
 
             if side_w > 0.0 {
                 let side = Rect::from_min_max(pos2(video_rect.right() + gap, area.top()), area.max);
-                ui.scope_builder(UiBuilder::new().max_rect(side).layout(Layout::top_down(Align::Min)), |ui| {
+                crate::theme::place(ui, UiBuilder::new().max_rect(side).layout(Layout::top_down(Align::Min)), |ui| {
                     let show_chat = live && self.settings.show_chat;
                     if show_chat {
                         let chat_rect = Rect::from_min_size(side.min, vec2(side.width(), (side.height() * 0.62).max(320.0)));
-                        ui.scope_builder(UiBuilder::new().max_rect(chat_rect).layout(Layout::top_down(Align::Min)), |ui| {
+                        crate::theme::place(ui, UiBuilder::new().max_rect(chat_rect).layout(Layout::top_down(Align::Min)), |ui| {
                             self.chat_panel(ui, &pal);
                         });
                         ui.add_space(12.0);

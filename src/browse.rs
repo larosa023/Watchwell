@@ -34,6 +34,19 @@ enum Msg {
     Watch(String, Result<WatchExtras, String>),
     Comments(String, bool, Result<(Vec<Comment>, Option<String>), String>),
     Channel(String, String, Result<ChannelPage, String>),
+    Chat(String, Result<(Vec<innertube::ChatItem>, Option<String>, u64), String>),
+}
+
+#[derive(Default)]
+pub struct LiveChat {
+    pub video_id: String,
+    pub items: std::collections::VecDeque<innertube::ChatItem>,
+    seen: std::collections::HashSet<String>,
+    pub next: Option<String>,
+    pub due: Option<std::time::Instant>,
+    pub in_flight: bool,
+    pub error: Option<String>,
+    pub unavailable: bool,
 }
 
 #[derive(Default)]
@@ -53,6 +66,7 @@ pub struct Browse {
     pub watch: HashMap<String, Load<WatchExtras>>,
     pub comments: HashMap<String, CommentsState>,
     pub channels: HashMap<(String, String), Load<ChannelPage>>,
+    pub chat: LiveChat,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     ctx: egui::Context,
@@ -70,6 +84,7 @@ impl Browse {
             watch: HashMap::new(),
             comments: HashMap::new(),
             channels: HashMap::new(),
+            chat: LiveChat::default(),
             tx,
             rx,
             ctx: ctx.clone(),
@@ -205,6 +220,43 @@ impl Browse {
         });
     }
 
+    /// Follow live chat for `video_id` (None stops it). Polls while `active`.
+    pub fn chat_tick(&mut self, video_id: Option<&str>, active: bool) {
+        let vid = video_id.unwrap_or("");
+        if self.chat.video_id != vid {
+            self.chat = LiveChat { video_id: vid.to_string(), ..Default::default() };
+        }
+        if vid.is_empty() || !active || self.chat.in_flight {
+            return;
+        }
+        if self.chat.next.is_none() && !self.chat.unavailable {
+            match self.watch.get(vid).and_then(|w| w.data.as_ref()) {
+                Some(w) => match &w.live_chat_token {
+                    Some(t) => {
+                        self.chat.next = Some(t.clone());
+                        self.chat.due = Some(std::time::Instant::now());
+                    }
+                    None => self.chat.unavailable = true,
+                },
+                None => return,
+            }
+        }
+        let (Some(tok), Some(due)) = (self.chat.next.clone(), self.chat.due) else { return };
+        let now = std::time::Instant::now();
+        if now < due {
+            self.ctx.request_repaint_after(due - now);
+            return;
+        }
+        self.chat.in_flight = true;
+        let v = vid.to_string();
+        self.spawn(move || Msg::Chat(v, innertube::live_chat(&tok).map_err(|e| e.to_string())));
+    }
+
+    /// Poll sooner (e.g. right after sending a message).
+    pub fn chat_poll_soon(&mut self) {
+        self.chat.due = Some(std::time::Instant::now() + std::time::Duration::from_millis(700));
+    }
+
     /// Forget failed loads so the next visit retries them.
     pub fn clear_errors(&mut self) {
         self.home.error = None;
@@ -242,6 +294,37 @@ impl Browse {
                     }
                 }
                 Msg::Channel(id, tab, r) => self.channels.entry((id, tab)).or_default().set(r),
+                Msg::Chat(vid, r) => {
+                    if vid != self.chat.video_id {
+                        continue;
+                    }
+                    let c = &mut self.chat;
+                    c.in_flight = false;
+                    match r {
+                        Ok((items, next, wait)) => {
+                            c.error = None;
+                            for it in items {
+                                if it.id.is_empty() || c.seen.insert(it.id.clone()) {
+                                    c.items.push_back(it);
+                                }
+                            }
+                            while c.items.len() > 300 {
+                                if let Some(it) = c.items.pop_front() {
+                                    c.seen.remove(&it.id);
+                                }
+                            }
+                            if next.is_none() {
+                                c.unavailable = true;
+                            }
+                            c.next = next;
+                            c.due = Some(std::time::Instant::now() + std::time::Duration::from_millis(wait.clamp(1000, 10000)));
+                        }
+                        Err(e) => {
+                            c.error = Some(e);
+                            c.due = Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
+                        }
+                    }
+                }
             }
         }
     }

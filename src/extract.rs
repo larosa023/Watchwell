@@ -120,8 +120,18 @@ impl VideoInfo {
     fn candidates(&self) -> Vec<&Format> {
         let fs = self.formats.iter().filter(|f| f.usable() && f.has_video());
         if self.live() {
-            // Live: YouTube's HLS variants carry muxed audio+video per quality.
-            fs.filter(|f| f.protocol.starts_with("m3u8") && f.has_audio()).collect()
+            // Live: prefer HLS variants with muxed audio+video. Newer YouTube manifests
+            // often split them (video-only HLS + separate audio HLS) — accept those next,
+            // then anything with video as a last resort.
+            let hls: Vec<&Format> = fs.clone().filter(|f| f.protocol.starts_with("m3u8")).collect();
+            let muxed: Vec<&Format> = hls.iter().copied().filter(|f| f.has_audio()).collect();
+            if !muxed.is_empty() {
+                muxed
+            } else if !hls.is_empty() {
+                hls
+            } else {
+                fs.collect()
+            }
         } else {
             let v: Vec<&Format> = fs.clone().filter(|f| !f.has_audio() && f.protocol.starts_with("http")).collect();
             if v.is_empty() {
@@ -153,9 +163,12 @@ impl VideoInfo {
         let audio = if video.has_audio() {
             None
         } else {
-            self.formats
-                .iter()
-                .filter(|f| f.usable() && f.has_audio() && !f.has_video())
+            let want_hls = video.protocol.starts_with("m3u8");
+            let audio_only: Vec<&Format> = self.formats.iter().filter(|f| f.usable() && f.has_audio() && !f.has_video()).collect();
+            let same_proto: Vec<&Format> =
+                audio_only.iter().copied().filter(|f| f.protocol.starts_with("m3u8") == want_hls).collect();
+            let pool = if same_proto.is_empty() { audio_only } else { same_proto };
+            pool.into_iter()
                 // Prefer original-language track, then opus, then bitrate.
                 .max_by_key(|f| {
                     let orig = f.format_note.as_deref().map(|n| n.contains("original")).unwrap_or(false);
@@ -165,6 +178,9 @@ impl VideoInfo {
                 })
                 .cloned()
         };
+        if self.live() && audio.is_none() && !video.has_audio() && video.acodec.is_some() {
+            log::warn!("live stream {} has no separate audio track; playing video-only format", video.format_id);
+        }
         Ok(Selection {
             quality: Quality { height: video.height.unwrap_or(0), fps: video.fps.unwrap_or(30.0).round() as u32 },
             video: video.clone(),
@@ -219,6 +235,10 @@ fn tool(name: &str) -> Option<PathBuf> {
 
 pub fn ytdlp_path() -> Option<PathBuf> {
     tool("yt-dlp")
+}
+
+pub fn deno_path() -> Option<PathBuf> {
+    tool("deno")
 }
 
 pub fn hidden_command(prog: &std::path::Path) -> Command {
@@ -276,6 +296,7 @@ pub fn video_id_from_url(u: &str) -> Option<String> {
 pub struct Extracted {
     pub info: VideoInfo,
     pub took: Duration,
+    pub warnings: Vec<String>,
 }
 
 /// Non-YouTube inputs (local files, direct stream URLs, mpv `av://` sources) skip yt-dlp.
@@ -307,12 +328,12 @@ fn direct_info(url: &str) -> Option<VideoInfo> {
 
 pub fn extract(url: &str, cookies_browser: Option<&str>) -> Result<Extracted> {
     if let Some(info) = direct_info(url) {
-        return Ok(Extracted { info, took: Duration::ZERO });
+        return Ok(Extracted { info, took: Duration::ZERO, warnings: vec![] });
     }
     let ytdlp = ytdlp_path().ok_or_else(|| anyhow!("yt-dlp was not found next to Watchwell or on PATH."))?;
     let t0 = Instant::now();
     let mut cmd = hidden_command(&ytdlp);
-    cmd.args(["-J", "--no-playlist", "--no-warnings", "--no-progress", "--no-check-formats"]);
+    cmd.args(["-J", "--no-playlist", "--no-progress", "--no-check-formats"]);
     if let Some(deno) = tool("deno") {
         cmd.arg("--js-runtimes").arg(format!("deno:{}", deno.display()));
     }
@@ -321,8 +342,14 @@ pub fn extract(url: &str, cookies_browser: Option<&str>) -> Result<Extracted> {
     }
     cmd.arg("--").arg(url);
     let out = cmd.output().context("failed to run yt-dlp")?;
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let warnings: Vec<String> = stderr.lines().filter(|l| l.contains("WARNING")).map(|l| l.replace("WARNING: ", "")).collect();
+    for w in &warnings {
+        log::warn!("yt-dlp: {w}");
+    }
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
+        log::error!("yt-dlp failed for {url}:\n{stderr}");
+        let err = &stderr;
         let line = err
             .lines()
             .rev()
@@ -331,7 +358,20 @@ pub fn extract(url: &str, cookies_browser: Option<&str>) -> Result<Extracted> {
         bail!("{}", line.trim_start_matches("ERROR: ").trim());
     }
     let info: VideoInfo = serde_json::from_slice(&out.stdout).context("could not parse yt-dlp output")?;
-    Ok(Extracted { info, took: t0.elapsed() })
+    log::info!(
+        "yt-dlp: {} formats for {} (live={}) in {:?}: {}",
+        info.formats.len(),
+        info.id,
+        info.live(),
+        t0.elapsed(),
+        info.formats
+            .iter()
+            .map(|f| format!("{}[{} {}x{} v={} a={}]", f.format_id, f.protocol, f.width.unwrap_or(0), f.height.unwrap_or(0),
+                f.vcodec.as_deref().unwrap_or("?"), f.acodec.as_deref().unwrap_or("?")))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    Ok(Extracted { info, took: t0.elapsed(), warnings })
 }
 
 #[cfg(test)]
@@ -386,6 +426,23 @@ mod tests {
         assert!(s.audio.is_none());
         let s = info.select(None, 720).unwrap();
         assert_eq!(s.video.format_id, "300");
+    }
+
+    #[test]
+    fn live_split_hls_pairs_hls_audio() {
+        let info = VideoInfo {
+            is_live: Some(true),
+            formats: vec![
+                f("232", "m3u8_native", "avc1", "none", Some(720), 30.0),
+                f("270", "m3u8_native", "avc1", "none", Some(1080), 30.0),
+                f("234", "m3u8_native", "none", "mp4a", None, 0.0),
+                f("140", "https", "none", "mp4a", None, 0.0),
+            ],
+            ..Default::default()
+        };
+        let s = info.select(None, 720).unwrap();
+        assert_eq!(s.video.format_id, "232");
+        assert_eq!(s.audio.unwrap().format_id, "234");
     }
 
     #[test]
