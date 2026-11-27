@@ -13,7 +13,7 @@ A fast, lightweight, native Windows YouTube player written in Rust.
 
 ## Install
 
-Unzip `Watchwell-windows-x64.zip` anywhere you can write to (for example `%LOCALAPPDATA%\Programs\Watchwell`) and run `Watchwell.exe`.
+Download `Watchwell.exe` from the latest release and run it. It is a single file; on first launch it unpacks its playback engine (libmpv, yt-dlp, deno) to `%LOCALAPPDATA%\Watchwell\runtime`.
 `runtime\` holds `libmpv-2.dll`, `yt-dlp.exe`, and `deno.exe`. yt-dlp needs deno for YouTube's player challenges.
 
 Keys: **Space/K** play/pause · **F** fullscreen · **Esc** leave fullscreen · **←/→** seek 5 s · **↑/↓** volume · **M** mute · **I** playback health · **Ctrl+L** link/search box.

@@ -143,6 +143,11 @@ fn candidate_paths() -> Vec<std::path::PathBuf> {
         &["libmpv.so.2", "libmpv.so"]
     };
     let mut out = Vec::new();
+    if let Some(d) = crate::runtime::dir() {
+        for n in names {
+            out.push(d.join(n));
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             for n in names {

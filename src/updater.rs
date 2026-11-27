@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 pub const REPO: &str = "larosa023/Watchwell";
 const PUBLIC_KEY_B64: &str = "KIaUvvHFYefcwvTEaeKmjqD/NTBJakXoJDoqfQqudio=";
-const ASSET: &str = "Watchwell-windows-x64.zip";
+const ASSET: &str = "Watchwell.exe";
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -105,39 +105,23 @@ fn install_dir() -> Result<PathBuf> {
 pub fn install(rel: &Release, progress: &dyn Fn(f32)) -> Result<PathBuf> {
     let sig_url = rel.sig_url.as_ref().ok_or_else(|| anyhow!("release {} is not signed — refusing to install", rel.version))?;
     let sig = net::get_text(sig_url)?;
-    let zip = download(&rel.zip_url, progress)?;
-    verify(&zip, &rel.version, &sig)?;
-
-    let dir = install_dir()?;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip)).context("corrupt update archive")?;
-    // Files in the zip live under "Watchwell/". Extract to a staging folder first.
-    let staging = dir.join(".update-staging");
-    let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging)?;
-    for i in 0..archive.len() {
-        let mut f = archive.by_index(i)?;
-        let Some(name) = f.enclosed_name() else { continue };
-        let rel_path: PathBuf = name.components().skip(1).collect();
-        if rel_path.as_os_str().is_empty() {
-            continue;
-        }
-        let out = staging.join(&rel_path);
-        if f.is_dir() {
-            std::fs::create_dir_all(&out)?;
-            continue;
-        }
-        if let Some(p) = out.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        let mut w = std::fs::File::create(&out)?;
-        std::io::copy(&mut f, &mut w)?;
+    let exe_bytes = download(&rel.zip_url, progress)?;
+    verify(&exe_bytes, &rel.version, &sig)?;
+    // A running exe can't be overwritten on Windows, but it can be renamed.
+    let current = std::env::current_exe()?;
+    let new = current.with_extension("new.exe");
+    std::fs::write(&new, &exe_bytes).context("couldn't write the update next to Watchwell")?;
+    let old = current.with_extension("exe.old");
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(&current, &old).context("couldn't move the running version aside")?;
+    if let Err(e) = std::fs::rename(&new, &current) {
+        let _ = std::fs::rename(&old, &current);
+        bail!("couldn't put the update in place: {e}");
     }
-    // Swap: running files can be renamed (not overwritten) on Windows.
-    swap_in(&staging, &dir)?;
-    let _ = std::fs::remove_dir_all(&staging);
-    Ok(dir.join(if cfg!(windows) { "Watchwell.exe" } else { "watchwell" }))
+    Ok(current)
 }
 
+#[allow(dead_code)]
 fn swap_in(src: &Path, dst: &Path) -> Result<()> {
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;

@@ -214,6 +214,9 @@ pub struct Selection {
 
 /// Directory containing bundled helper tools (yt-dlp, deno).
 pub fn tools_dir() -> Option<PathBuf> {
+    if let Some(d) = crate::runtime::dir() {
+        return Some(d);
+    }
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?.to_path_buf();
     let t = dir.join("runtime");

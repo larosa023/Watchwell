@@ -23,9 +23,6 @@ jobs:
       - name: Test
         run: cargo test --release
 
-      - name: Build
-        run: cargo build --release
-
       - name: Fetch runtime (libmpv, yt-dlp, deno)
         shell: pwsh
         env:
@@ -44,12 +41,22 @@ jobs:
           # deno (JavaScript runtime yt-dlp needs for YouTube's player challenges)
           Invoke-WebRequest https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip -OutFile deno.zip
           Expand-Archive deno.zip -DestinationPath dist/Watchwell/runtime -Force
-          Copy-Item target/release/watchwell.exe dist/Watchwell/Watchwell.exe
           Get-ChildItem -Recurse dist | Format-Table FullName, Length
           dist/Watchwell/runtime/yt-dlp.exe --version
           "libmpv: $($asset.name)" | Out-File dist/Watchwell/runtime/VERSIONS.txt
           "yt-dlp: $(dist/Watchwell/runtime/yt-dlp.exe --version)" | Out-File -Append dist/Watchwell/runtime/VERSIONS.txt
           "$(dist/Watchwell/runtime/deno.exe --version | Select-Object -First 1)" | Out-File -Append dist/Watchwell/runtime/VERSIONS.txt
+          Compress-Archive -Path dist/Watchwell/runtime/* -DestinationPath runtime.zip -CompressionLevel Optimal
+
+      - name: Build single exe (runtime embedded)
+        shell: pwsh
+        run: |
+          $env:WATCHWELL_RUNTIME_ZIP = (Resolve-Path runtime.zip).Path
+          $env:WATCHWELL_RUNTIME_ID = (Get-FileHash runtime.zip -Algorithm SHA256).Hash.Substring(0,12).ToLower()
+          cargo build --release --features bundled
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target/release/watchwell.exe out/Watchwell.exe
+          Get-Item out/Watchwell.exe | Format-Table Name, Length
 
       - name: Smoke test (software OpenGL via Mesa; runners have no GPU)
         shell: pwsh
@@ -62,7 +69,8 @@ jobs:
           $asset = $rel.assets | Where-Object { $_.name -match 'release-msvc\.7z$' } | Select-Object -First 1
           Invoke-WebRequest $asset.browser_download_url -OutFile mesa.7z
           7z x mesa.7z -omesa -y | Out-Null
-          Copy-Item -Recurse dist/Watchwell test
+          New-Item -ItemType Directory -Force test | Out-Null
+          Copy-Item out/Watchwell.exe test/
           Copy-Item mesa/x64/*.dll test/
           $p = Start-Process test/Watchwell.exe -ArgumentList '--selftest','av://lavfi:testsrc2=size=640x360:rate=30','--seconds','6','--report','selftest-local.json' -PassThru -Wait
           Get-Content selftest-local.json
@@ -92,14 +100,12 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: |
-          $env:PATH = "$PWD\test\runtime;$env:PATH"
           test/Watchwell.exe --probe | Tee-Object probe.txt
 
       - name: Package
         shell: pwsh
         run: |
-          Compress-Archive -Path dist/Watchwell -DestinationPath Watchwell-windows-x64.zip
-          (Get-FileHash Watchwell-windows-x64.zip -Algorithm SHA256).Hash.ToLower() + "  Watchwell-windows-x64.zip" | Out-File -Encoding ascii Watchwell-windows-x64.zip.sha256
+          (Get-FileHash out/Watchwell.exe -Algorithm SHA256).Hash.ToLower() + "  Watchwell.exe" | Out-File -Encoding ascii out/Watchwell.exe.sha256
 
       - name: Sign release
         shell: pwsh
@@ -108,7 +114,7 @@ jobs:
         run: |
           if (-not $env:WATCHWELL_SIGNING_KEY) { Write-Host "::warning::WATCHWELL_SIGNING_KEY secret not set; build is unsigned and the in-app updater will refuse it."; exit 0 }
           $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          target/release/sign-release.exe Watchwell-windows-x64.zip $ver
+          cargo run --release --bin sign-release -- out/Watchwell.exe $ver
 
       - name: Publish GitHub release (version tags, or a main commit containing [release])
         if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]'))
@@ -121,16 +127,16 @@ jobs:
           if ("${{ github.ref_type }}" -eq "tag" -and $tag -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} doesn't match Cargo.toml version $ver" }
           gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) { Write-Host "Release $tag already exists; bump the version in Cargo.toml."; exit 0 }
-          $files = @('Watchwell-windows-x64.zip', 'Watchwell-windows-x64.zip.sha256')
-          if (Test-Path Watchwell-windows-x64.zip.sig) { $files += 'Watchwell-windows-x64.zip.sig' }
+          $files = @('out/Watchwell.exe', 'out/Watchwell.exe.sha256')
+          if (Test-Path out/Watchwell.exe.sig) { $files += 'out/Watchwell.exe.sig' }
           gh release create $tag @files --target "${{ github.sha }}" --title "Watchwell $tag" --generate-notes
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Watchwell-windows-x64
+          name: Watchwell
           path: |
-            Watchwell-windows-x64.zip
-            Watchwell-windows-x64.zip.sha256
-            Watchwell-windows-x64.zip.sig
+            out/Watchwell.exe
+            out/Watchwell.exe.sha256
+            out/Watchwell.exe.sig
             selftest-*.json
             probe.txt

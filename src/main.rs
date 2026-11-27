@@ -14,6 +14,7 @@ mod icons;
 mod metrics;
 mod mpv;
 mod player;
+mod runtime;
 mod theme;
 mod updater;
 
@@ -142,6 +143,7 @@ fn main() {
     init_logging();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(|a| a == "--probe").unwrap_or(false) {
+        runtime::ensure();
         probe();
         return;
     }
@@ -171,6 +173,7 @@ fn main() {
         i += 1;
     }
     log::info!("Watchwell {} starting", env!("CARGO_PKG_VERSION"));
+    runtime::ensure();
     let is_test = selftest.is_some();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
