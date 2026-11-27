@@ -68,17 +68,25 @@ jobs:
           Get-Content selftest-local.json
           if ($p.ExitCode -ne 0) { throw "self-test failed ($($p.ExitCode))" }
 
-      - name: Real YouTube livestream self-test (informational; datacenter IPs are often bot-checked)
+      - name: Real YouTube self-tests (informational; datacenter IPs are often bot-checked)
         continue-on-error: true
         shell: pwsh
         env:
           GALLIUM_DRIVER: llvmpipe
         run: |
-          $p = Start-Process test/Watchwell.exe -ArgumentList '--selftest','https://www.youtube.com/watch?v=jfKfPfyJRdk','--seconds','20','--report','selftest-youtube-live.json' -PassThru -Wait
-          if (Test-Path selftest-youtube-live.json) { Get-Content selftest-youtube-live.json }
-          Get-Content "$env:APPDATA/Watchwell/data/watchwell.log" -ErrorAction SilentlyContinue | Select-Object -Last 30
-          Get-ChildItem -Recurse "$env:APPDATA/Watchwell" -ErrorAction SilentlyContinue | Select-Object FullName
-          exit $p.ExitCode
+          $tests = @(
+            @{ name = 'youtube-live'; url = 'https://www.youtube.com/@LofiGirl/live'; secs = '25' },
+            @{ name = 'youtube-vod';  url = 'https://www.youtube.com/watch?v=aqz-KE-bpKQ'; secs = '15' }
+          )
+          $failed = 0
+          foreach ($t in $tests) {
+            $p = Start-Process test/Watchwell.exe -ArgumentList '--selftest',$t.url,'--seconds',$t.secs,'--report',"selftest-$($t.name).json" -PassThru -Wait
+            Write-Host "== $($t.name): exit $($p.ExitCode)"
+            if (Test-Path "selftest-$($t.name).json") { Get-Content "selftest-$($t.name).json" }
+            if ($p.ExitCode -ne 0) { $failed++ }
+          }
+          Get-ChildItem -Recurse "$env:APPDATA/Watchwell" -Filter watchwell.log -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName | Select-Object -Last 40 }
+          exit $failed
 
       - name: Package
         shell: pwsh

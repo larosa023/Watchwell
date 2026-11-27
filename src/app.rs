@@ -10,9 +10,21 @@ use eframe::egui::{
 };
 use std::time::Instant;
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum Page {
+    Watch,
+    Home,
+    Search,
+    Playlists,
+    Playlist(String, String),
+    Liked,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub google: crate::auth::ClientConfig,
+    pub show_chat: bool,
     pub theme: ThemeMode,
     pub accent: [u8; 3],
     pub playback: PlaybackPrefs,
@@ -36,17 +48,22 @@ impl Default for Settings {
             playback: PlaybackPrefs::default(),
             show_stats: false,
             recent: vec![],
+            google: Default::default(),
+            show_chat: true,
         }
     }
 }
 
 pub struct WatchwellApp {
-    settings: Settings,
-    player: Result<Player, String>,
-    link: String,
+    pub(crate) settings: Settings,
+    pub(crate) player: Result<Player, String>,
+    pub(crate) link: String,
     link_error: Option<String>,
     fullscreen: bool,
-    show_settings: bool,
+    pub(crate) show_settings: bool,
+    pub(crate) page: Page,
+    pub(crate) account: crate::account::Account,
+    pub(crate) search_text: String,
     last_pointer_move: Instant,
     last_pointer_pos: Option<egui::Pos2>,
     seek_drag: Option<f64>,
@@ -67,14 +84,23 @@ impl WatchwellApp {
         if selftest.is_some() {
             settings.show_stats = true;
         }
+        let pixcheck = selftest.is_some() || std::env::var_os("WATCHWELL_PIXCHECK").is_some();
         let initial_url = selftest.as_ref().map(|t| t.url.clone()).or(initial_url);
         theme::apply(&cc.egui_ctx, settings.theme, settings.accent);
+        egui_extras::install_image_loaders(&cc.egui_ctx);
         let player = Player::new(cc, &settings.playback).map_err(|e| format!("{e:#}"));
+        let account = crate::account::Account::new(&cc.egui_ctx, &settings.google);
+        if let Ok(p) = &player {
+            p.set_pixel_check(pixcheck);
+        }
         if let Err(e) = &player {
             log::error!("player init failed: {e}");
         }
         let mut app = Self {
             applied_theme: Some((settings.theme, settings.accent)),
+            page: Page::Watch,
+            account,
+            search_text: String::new(),
             settings,
             player,
             link: String::new(),
@@ -96,15 +122,23 @@ impl WatchwellApp {
         app
     }
 
-    fn play_link(&mut self) {
+    pub(crate) fn play_link(&mut self) {
+        self.link_error = None;
         match extract::normalize_input(&self.link) {
             Some(url) => {
-                self.link_error = None;
+                self.page = Page::Watch;
                 if let Ok(p) = &mut self.player {
                     p.open(&url, None, None, &self.settings.playback);
                 }
             }
-            None => self.link_error = Some("That doesn't look like a YouTube link or video ID.".into()),
+            None if !self.link.trim().is_empty() => {
+                // Not a link: treat it as a search.
+                self.search_text = self.link.trim().to_string();
+                let q = self.search_text.clone();
+                self.account.run_search(&q);
+                self.page = Page::Search;
+            }
+            None => {}
         }
     }
 
@@ -183,6 +217,7 @@ impl WatchwellApp {
                     "startup_ms": s.first_frame_ms,
                     "played_s": p.played_secs(),
                     "frames_painted": frames,
+                    "visible_fraction": p.visible_fraction(),
                     "hwdec": s.hwdec,
                     "codec": s.video_codec,
                     "size": [s.width, s.height],
@@ -197,7 +232,8 @@ impl WatchwellApp {
                     "elapsed_s": elapsed,
                 });
                 let failed = matches!(p.status, Status::Error(_));
-                let passed = p.has_frame() && frames > 10 && p.played_secs() >= t.seconds;
+                let visible = p.visible_fraction();
+                let passed = p.has_frame() && frames > 10 && p.played_secs() >= t.seconds && visible > 0.2;
                 (passed || failed || elapsed > t.seconds + 90.0, passed, summary)
             }
         };
@@ -243,12 +279,17 @@ impl WatchwellApp {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.link)
                             .id(egui::Id::unique("link-field"))
-                            .hint_text("Paste a YouTube link, video ID, or @channel (Ctrl+L)")
+                            .hint_text("Paste a YouTube link or search  (Ctrl+L)")
                             .desired_width(field_w)
                             .margin(egui::Margin::symmetric(10, 7)),
                     );
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    let play = icons::pill(ui, Icon::Play, "Play", pal.accent, pal.on_accent);
+                    let is_link = extract::normalize_input(&self.link).is_some() || self.link.trim().is_empty();
+                    let play = if is_link {
+                        icons::pill(ui, Icon::Play, "Play", pal.accent, pal.on_accent)
+                    } else {
+                        icons::pill(ui, Icon::Tune, "Search", pal.accent, pal.on_accent)
+                    };
                     if enter || play.clicked() {
                         self.play_link();
                     }
@@ -314,9 +355,9 @@ impl WatchwellApp {
             }
         };
 
-        if player.has_media() {
-            ui.painter().add(player.paint_callback(rect));
-        }
+        // Always drive the mpv renderer (it draws black when idle). Rendering before the
+        // first video frame arrives keeps libmpv's frame hand-off in a known-good state.
+        ui.painter().add(player.paint_callback(rect));
 
         // Pointer activity drives control auto-hide.
         let pos = ui.input(|i| i.pointer.hover_pos());
@@ -549,6 +590,10 @@ impl WatchwellApp {
                     }
                 });
                 if live {
+                    let chat_c = if self.settings.show_chat { pal.accent } else { Color32::WHITE };
+                    if ui.add(egui::Button::new(RichText::new("Chat").color(chat_c)).frame(false)).clicked() {
+                        self.settings.show_chat = !self.settings.show_chat;
+                    }
                     ui.menu_button(RichText::new("Live delay").color(Color32::WHITE), |ui| {
                         ui.label(RichText::new("Play behind live").strong());
                         ui.label(RichText::new("More delay = bigger buffer = fewer stalls").small());
@@ -645,12 +690,18 @@ impl WatchwellApp {
                     ui.end_row();
                 });
                 ui.separator();
+                let pal = theme::palette(theme::is_dark(ui.ctx()), self.settings.accent);
+                self.account_settings(ui, &pal);
+                ui.separator();
                 ui.heading("About");
                 ui.label(format!("Watchwell {}", env!("CARGO_PKG_VERSION")));
                 let dir = crate::metrics::data_dir();
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("Data & playback reports: {}", dir.display())).small());
                 });
+                if ui.button("Open data folder").clicked() {
+                    crate::net::open_browser(&dir.display().to_string());
+                }
             });
         self.show_settings = open;
     }
@@ -676,11 +727,33 @@ impl eframe::App for WatchwellApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
 
-        if !self.fullscreen {
+        let pal = theme::palette(theme::is_dark(&ctx), self.settings.accent);
+        let (live, vid) = match &self.player {
+            Ok(p) if p.has_media() && p.is_live() => (true, p.info.as_ref().map(|i| i.id.clone())),
+            _ => (false, None),
+        };
+        self.account.chat_for(vid.as_deref());
+        let chat_visible = live && self.settings.show_chat && self.page == Page::Watch && !self.fullscreen;
+        self.account.update(chat_visible);
+
+        if self.fullscreen {
+            self.page = Page::Watch;
+        } else {
             self.top_bar(ui);
-            self.info_strip(ui);
+            self.nav_rail(ui, &pal);
         }
-        egui::CentralPanel::no_frame().show(ui, |ui| self.video_area(ui));
+        if self.page == Page::Watch {
+            if !self.fullscreen {
+                self.info_strip(ui);
+            }
+            if chat_visible {
+                self.chat_panel(ui, &pal);
+            }
+            egui::CentralPanel::no_frame().show(ui, |ui| self.video_area(ui));
+        } else {
+            self.mini_player(ui, &pal);
+            self.library_page(ui);
+        }
         if self.show_settings {
             self.settings_window(&ctx);
         }

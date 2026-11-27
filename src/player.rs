@@ -102,6 +102,8 @@ pub struct GlVideo {
     tex: Option<glow::Texture>,
     size: (i32, i32),
     pub frames: u64,
+    pixel_check: bool,
+    visible: f64,
 }
 
 impl GlVideo {
@@ -118,6 +120,7 @@ impl GlVideo {
                 if let Some(f) = self.fbo.take() {
                     gl.delete_framebuffer(f);
                 }
+                log::debug!("video surface {}x{} (was {}x{})", w, h, self.size.0, self.size.1);
                 let tex = gl.create_texture().unwrap();
                 gl.bind_texture(glow::TEXTURE_2D, Some(tex));
                 gl.tex_image_2d(
@@ -144,7 +147,27 @@ impl GlVideo {
             let fbo = self.fbo.unwrap();
             gl.disable(glow::SCISSOR_TEST);
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            // Give mpv a clean slate: egui leaves blending, its program/VAO and the
+            // widget viewport bound, and mpv doesn't reset state it doesn't use.
+            gl.viewport(0, 0, w, h);
+            gl.disable(glow::BLEND);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::DEPTH_TEST);
+            gl.use_program(None);
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, None);
             rc.render(fbo.0.get() as i32, w, h, true);
+            if self.pixel_check && self.frames % 30 == 0 {
+                // Self-test: confirm mpv actually produced a visible picture.
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                let mut all = vec![0u8; (w * h * 4) as usize];
+                gl.read_pixels(0, 0, w, h, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut all)));
+                let nb = all.chunks(4).filter(|p| p[0] > 10 || p[1] > 10 || p[2] > 10).count();
+                self.visible = nb as f64 / (w as f64 * h as f64);
+            }
             // mpv may leave its own GL state behind; reset what affects blits.
             gl.disable(glow::SCISSOR_TEST);
             gl.disable(glow::FRAMEBUFFER_SRGB);
@@ -229,7 +252,7 @@ pub struct Player {
 }
 
 unsafe extern "C" fn wakeup(d: *mut std::ffi::c_void) {
-    let ctx = &*(d as *const egui::Context);
+    let ctx = unsafe { &*(d as *const egui::Context) };
     ctx.request_repaint();
 }
 
@@ -263,9 +286,30 @@ impl Player {
             }
         }
         mpv.set_option("hwdec", &prefs.hwdec).ok();
+        // Extra mpv options for troubleshooting, e.g. WATCHWELL_MPVOPTS="gpu-debug=yes;dscale=bilinear"
+        if let Ok(extra) = std::env::var("WATCHWELL_MPVOPTS") {
+            for kv in extra.split(';').filter(|s| !s.is_empty()) {
+                if let Some((k, v)) = kv.split_once('=') {
+                    if let Err(e) = mpv.set_option(k.trim(), v.trim()) {
+                        log::warn!("{e}");
+                    }
+                }
+            }
+        }
         mpv.set_option("cache-pause-wait", &format!("{}", prefs.resume_buffer_s)).ok();
         mpv.set_option("volume", &format!("{}", prefs.volume)).ok();
         mpv.set_option("mute", if prefs.muted { "yes" } else { "no" }).ok();
+        // Software OpenGL (Mesa llvmpipe in VMs/CI, Microsoft basic renderer) intermittently
+        // produces blank output with mpv's float intermediate buffers; use 8-bit there.
+        if let Some(gl) = &cc.gl {
+            let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
+            log::info!("OpenGL renderer: {renderer}");
+            let r = renderer.to_lowercase();
+            if ["llvmpipe", "softpipe", "gdi generic", "basic render", "swiftshader"].iter().any(|k| r.contains(k)) {
+                log::warn!("software OpenGL detected; using 8-bit intermediate buffers");
+                mpv.set_option("fbo-format", "rgba8").ok();
+            }
+        }
         mpv.initialize()?;
         let lvl = std::env::var("WATCHWELL_MPVLOG").unwrap_or_else(|_| "warn".into());
         mpv.request_log_messages(&lvl).ok();
@@ -280,7 +324,7 @@ impl Player {
         let (tx, rx) = channel();
         Ok(Player {
             mpv: Arc::new(mpv),
-            video: Arc::new(Mutex::new(GlVideo { rc: Some(rc), fbo: None, tex: None, size: (0, 0), frames: 0 })),
+            video: Arc::new(Mutex::new(GlVideo { rc: Some(rc), fbo: None, tex: None, size: (0, 0), frames: 0, pixel_check: false, visible: 0.0 })),
             status: Status::Idle,
             info: None,
             selection: None,
@@ -476,8 +520,20 @@ impl Player {
     pub fn has_media(&self) -> bool {
         !matches!(self.status, Status::Idle | Status::Resolving | Status::Error(_))
     }
+    fn played_secs_inner(&self) -> f64 {
+        self.play_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0)
+    }
     pub fn played_secs(&self) -> f64 {
         self.play_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0)
+    }
+    pub fn set_pixel_check(&self, on: bool) {
+        if let Ok(mut v) = self.video.lock() {
+            v.pixel_check = on;
+        }
+    }
+    /// Fraction of non-black pixels in the last checked frame (self-test only).
+    pub fn visible_fraction(&self) -> f64 {
+        self.video.lock().map(|v| v.visible).unwrap_or(0.0)
     }
     pub fn frames_painted(&self) -> u64 {
         self.video.lock().map(|v| v.frames).unwrap_or(0)
@@ -602,10 +658,15 @@ impl Player {
                 let (ws, pb) = metrics::process_memory();
                 s.working_set = ws;
                 s.private_bytes = pb;
+                if let Ok(path) = std::env::var("WATCHWELL_SHOT") {
+                    if self.play_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0) > 4.0 && !std::path::Path::new(&path).exists() {
+                        m.command(&["screenshot-to-file", &path, "video"]).ok();
+                    }
+                }
                 if std::env::var_os("WATCHWELL_DEBUG").is_some() {
                     log::info!(
-                        "status={:?} t={:.1} buf={:.1}s hw={} {}x{} fps={:.1} drop={}/{} stalls={} mem={}MB",
-                        self.status, self.time_pos, s.buffer_s, s.hwdec, s.width, s.height, s.fps, s.dropped,
+                        "frames={} vis={:.2} status={:?} t={:.1} buf={:.1}s hw={} {}x{} fps={:.1} drop={}/{} stalls={} mem={}MB",
+                        self.video.lock().map(|v| v.frames).unwrap_or(0), self.video.lock().map(|v| v.visible).unwrap_or(0.0), self.status, self.time_pos, s.buffer_s, s.hwdec, s.width, s.height, s.fps, s.dropped,
                         s.decoder_dropped, s.stalls, ws / 1048576
                     );
                 }
