@@ -215,6 +215,8 @@ impl GlVideo {
 
 struct ExtractDone {
     req: u64,
+    /// true = yt-dlp (slow, robust) result; false = fast path or the only resolver.
+    slow: bool,
     result: Result<(extract::Extracted, Option<f64>), String>,
 }
 
@@ -262,6 +264,12 @@ pub struct Player {
     /// Whether we already retried this item through mpv's own yt-dlp integration.
     fallback_tried: bool,
     resolver: Resolver,
+    /// Fast path and yt-dlp run in parallel; whichever is usable first plays and the
+    /// other is kept as an instant fallback.
+    racing: bool,
+    fast_failed: bool,
+    slow_error: Option<String>,
+    backup: Option<(extract::Extracted, Option<f64>)>,
     /// Which resolver produced the current streams ("fast", "yt-dlp", ...).
     pub source: &'static str,
     /// True when the current item is playing via mpv's yt-dlp hook.
@@ -376,6 +384,10 @@ impl Player {
             last_error_log: vec![],
             fallback_tried: false,
             resolver: Resolver::Auto,
+            racing: false,
+            fast_failed: false,
+            slow_error: None,
+            backup: None,
             source: "",
             via_hook: false,
             extract_warnings: vec![],
@@ -423,22 +435,55 @@ impl Player {
         let now = Instant::now();
         self.requested_at = Some(now);
         self.pending = Some(Pending { url: url.to_string(), want, start, requested_at: now, retry });
-        let tx = self.tx.clone();
-        let ctx = self.egui_ctx.clone();
-        let url = url.to_string();
-        std::thread::spawn(move || {
-            let result = extract::extract(&url, cookies.as_deref(), allow_fast).map_err(|e| e.to_string()).map(|ex| {
-                // For live HLS, read the segment duration so "seconds behind live" maps to segments.
-                let td = if ex.info.live() {
-                    ex.info.select(None, 1080).ok().and_then(|s| target_duration(&s.video.url))
-                } else {
-                    None
-                };
-                (ex, td)
+        let id = extract::video_id_from_url(url);
+        self.racing = allow_fast && cookies.is_none() && id.is_some();
+        self.fast_failed = false;
+        self.slow_error = None;
+        self.backup = None;
+        let with_td = |ex: extract::Extracted| {
+            // For live HLS, read the segment duration so "seconds behind live" maps to segments.
+            let td = if ex.info.live() { ex.info.select(None, 1080).ok().and_then(|s| target_duration(&s.video.url)) } else { None };
+            (ex, td)
+        };
+        if self.racing {
+            let (tx, ctx, vid) = (self.tx.clone(), self.egui_ctx.clone(), id.clone().unwrap());
+            std::thread::spawn(move || {
+                let result = crate::fastpath::resolve(&vid)
+                    .map(|f| extract::Extracted { info: f.info, took: f.took, warnings: vec![], source: "fast" })
+                    .map(with_td)
+                    .map_err(|e| e.to_string());
+                if let Err(e) = &result {
+                    log::warn!("fast path failed for {vid}: {e}");
+                }
+                let _ = tx.send(ExtractDone { req, slow: false, result });
+                ctx.request_repaint();
             });
-            let _ = tx.send(ExtractDone { req, result });
+        }
+        let (tx, ctx, url) = (self.tx.clone(), self.egui_ctx.clone(), url.to_string());
+        let slow = self.racing;
+        std::thread::spawn(move || {
+            let result = extract::extract(&url, cookies.as_deref(), false).map_err(|e| e.to_string()).map(with_td);
+            let _ = tx.send(ExtractDone { req, slow, result });
             ctx.request_repaint();
         });
+    }
+
+    fn start_extracted(&mut self, ex: extract::Extracted, td: Option<f64>, prefs: &PlaybackPrefs) {
+        self.stats.extract_ms = self.requested_at.map(|t| t.elapsed().as_millis() as u64).unwrap_or(ex.took.as_millis() as u64);
+        self.extract_warnings = ex.warnings.clone();
+        self.source = ex.source;
+        log::info!("playing via {} (resolved in {} ms)", ex.source, self.stats.extract_ms);
+        let (want, start) = self.pending.as_ref().map(|p| (p.want, p.start)).unwrap_or((None, None));
+        self.start_playback(ex.info, want, start, td, prefs);
+    }
+
+    fn resolve_error(&mut self, e: String) {
+        let hint = if e.contains("not a bot") {
+            "\n\nYouTube wants proof you're signed in. Pick a browser under Settings → Playback → Browser cookies and try again."
+        } else {
+            ""
+        };
+        self.status = Status::Error(format!("{e}{hint}"));
     }
 
     fn start_playback(&mut self, info: VideoInfo, want: Option<Quality>, start: Option<f64>, td: Option<f64>, prefs: &PlaybackPrefs) {
@@ -473,9 +518,14 @@ impl Player {
                 d => ((d.secs() / seg).ceil() as i64).max(2),
             };
             m.set_prop("demuxer-lavf-o", &format!("live_start_index=-{n},seg_max_retry=5,m3u8_hold_counters=30")).ok();
+            // HLS segments are self-describing; don't spend seconds probing them.
+            m.set_prop("demuxer-lavf-analyzeduration", "0.5").ok();
+            m.set_prop("demuxer-lavf-probesize", "500000").ok();
             self.stats.live_segment_s = td;
         } else {
             m.set_prop("demuxer-lavf-o", "").ok();
+            m.set_prop("demuxer-lavf-analyzeduration", "0").ok();
+            m.set_prop("demuxer-lavf-probesize", "5000000").ok();
         }
         m.command(&["change-list", "audio-files", "clr", ""]).ok();
         if let Some(a) = &sel.audio {
@@ -652,22 +702,40 @@ impl Player {
             if done.req != self.req_counter {
                 continue;
             }
-            let p = self.pending.take();
-            match done.result {
-                Ok((ex, td)) => {
-                    self.stats.extract_ms = ex.took.as_millis() as u64;
-                    self.extract_warnings = ex.warnings.clone();
-                    self.source = ex.source;
-                    let (want, start) = p.as_ref().map(|p| (p.want, p.start)).unwrap_or((None, None));
-                    self.start_playback(ex.info, want, start, td, prefs);
+            let waiting = self.status == Status::Resolving && self.selection.is_none();
+            match (done.slow, done.result) {
+                (false, Ok((ex, td))) => {
+                    if waiting {
+                        self.start_extracted(ex, td, prefs);
+                    }
                 }
-                Err(e) => {
-                    let hint = if e.contains("not a bot") {
-                        "\n\nYouTube wants proof you're signed in. Pick a browser under Settings → Playback → Browser cookies and try again."
+                (false, Err(e)) => {
+                    if self.racing {
+                        self.fast_failed = true;
+                        if let Some((ex, td)) = self.backup.take() {
+                            if waiting {
+                                self.start_extracted(ex, td, prefs);
+                            }
+                        } else if let Some(se) = self.slow_error.clone() {
+                            self.resolve_error(se);
+                        }
                     } else {
-                        ""
-                    };
-                    self.status = Status::Error(format!("{e}{hint}"))
+                        self.resolve_error(e);
+                    }
+                }
+                (true, Ok((ex, td))) => {
+                    // If yt-dlp beat the fast path, the fast path is stuck: just play.
+                    if waiting {
+                        self.start_extracted(ex, td, prefs);
+                    } else {
+                        self.backup = Some((ex, td));
+                    }
+                }
+                (true, Err(e)) => {
+                    self.slow_error = Some(e.clone());
+                    if waiting && self.fast_failed {
+                        self.resolve_error(e);
+                    }
                 }
             }
         }
@@ -699,15 +767,16 @@ impl Player {
                                 let q = self.selection.as_ref().map(|s| s.quality);
                                 self.open_inner(&url, q, None, prefs, r);
                             }
-                        } else if reason == mpv::END_FILE_ERROR && !self.first_frame && self.source == "fast" {
-                            // Fast-path URLs rejected: resolve again with yt-dlp.
-                            log::warn!("fast-path stream failed ({:?}); re-resolving with yt-dlp", error);
-                            self.resolver = Resolver::YtDlp;
-                            if let Some(url) = self.url.clone() {
-                                let q = self.selection.as_ref().map(|s| s.quality);
-                                let keep = self.requested_at;
-                                self.open_inner(&url, q, None, prefs, 1);
-                                self.requested_at = keep;
+                        } else if reason == mpv::END_FILE_ERROR && !self.first_frame && self.source == "fast" && self.slow_error.is_none() {
+                            // Fast-path URLs were rejected: switch to the yt-dlp result (already
+                            // resolved in parallel, or arriving shortly).
+                            log::warn!("fast-path stream failed ({:?}); switching to yt-dlp result", error);
+                            self.fast_failed = true;
+                            self.source = "";
+                            self.selection = None;
+                            self.status = Status::Resolving;
+                            if let Some((ex, td)) = self.backup.take() {
+                                self.start_extracted(ex, td, prefs);
                             }
                         } else if reason == mpv::END_FILE_ERROR && !self.first_frame && !self.fallback_tried && self.play_via_hook(self.selection.clone(), prefs) {
                             log::warn!("direct stream failed ({:?}); retrying through mpv's yt-dlp path", error);

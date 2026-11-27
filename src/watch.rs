@@ -72,13 +72,20 @@ impl WatchwellApp {
                 let side = Rect::from_min_max(pos2(video_rect.right() + gap, area.top()), area.max);
                 crate::theme::place(ui, UiBuilder::new().max_rect(side).layout(Layout::top_down(Align::Min)), |ui| {
                     let show_chat = live && self.settings.show_chat;
+                    let mut list_rect = side;
                     if show_chat {
-                        let chat_rect = Rect::from_min_size(side.min, vec2(side.width(), (side.height() * 0.62).max(320.0)));
+                        // Chat gets its own block; Up next starts below it (never on top of it).
+                        let chat_h = (side.height() * 0.6).clamp(300.0, side.height() - 160.0);
+                        let chat_rect = Rect::from_min_size(side.min, vec2(side.width(), chat_h));
                         crate::theme::place(ui, UiBuilder::new().max_rect(chat_rect).layout(Layout::top_down(Align::Min)), |ui| {
+                            ui.set_clip_rect(chat_rect);
                             self.chat_panel(ui, &pal);
                         });
-                        ui.add_space(12.0);
+                        list_rect = Rect::from_min_max(pos2(side.left(), chat_rect.bottom() + 14.0), side.max);
                     }
+                    let mut list_ui = ui.new_child(UiBuilder::new().max_rect(list_rect).layout(Layout::top_down(Align::Min)));
+                    list_ui.set_clip_rect(list_rect);
+                    let ui = &mut list_ui;
                     egui::ScrollArea::vertical().id_salt("up-next").auto_shrink(false).show(ui, |ui| {
                         if let Some(c) = self.up_next(ui, &pal) {
                             click = Some(c);

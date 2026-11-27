@@ -37,14 +37,27 @@ jobs:
           Invoke-WebRequest $asset.browser_download_url -OutFile mpv-dev.7z
           7z e mpv-dev.7z libmpv-2.dll -odist/Watchwell/runtime -y | Out-Null
           # yt-dlp
-          Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe -OutFile dist/Watchwell/runtime/yt-dlp.exe
+          # Prefer the unpacked ("onedir") yt-dlp build: it starts ~1-2 s faster per call than the one-file exe.
+          try {
+            Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip -OutFile ytdlp_win.zip
+            Expand-Archive ytdlp_win.zip -DestinationPath dist/Watchwell/runtime/ytdlp -Force
+            $exe = Get-ChildItem -Recurse dist/Watchwell/runtime/ytdlp -Filter yt-dlp.exe | Select-Object -First 1
+            if (-not $exe) { throw "no yt-dlp.exe in onedir zip" }
+            Write-Host "yt-dlp onedir: $($exe.FullName)"
+            Set-Alias ytdlp $exe.FullName
+          } catch {
+            Write-Host "onedir build unavailable ($_); using one-file exe"
+            Remove-Item -Recurse -Force dist/Watchwell/runtime/ytdlp -ErrorAction SilentlyContinue
+            Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe -OutFile dist/Watchwell/runtime/yt-dlp.exe
+          }
           # deno (JavaScript runtime yt-dlp needs for YouTube's player challenges)
           Invoke-WebRequest https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip -OutFile deno.zip
           Expand-Archive deno.zip -DestinationPath dist/Watchwell/runtime -Force
           Get-ChildItem -Recurse dist | Format-Table FullName, Length
-          dist/Watchwell/runtime/yt-dlp.exe --version
+          $y = (Get-ChildItem -Recurse dist/Watchwell/runtime -Filter yt-dlp.exe | Select-Object -First 1).FullName
+          & $y --version
           "libmpv: $($asset.name)" | Out-File dist/Watchwell/runtime/VERSIONS.txt
-          "yt-dlp: $(dist/Watchwell/runtime/yt-dlp.exe --version)" | Out-File -Append dist/Watchwell/runtime/VERSIONS.txt
+          "yt-dlp: $(& $y --version)" | Out-File -Append dist/Watchwell/runtime/VERSIONS.txt
           "$(dist/Watchwell/runtime/deno.exe --version | Select-Object -First 1)" | Out-File -Append dist/Watchwell/runtime/VERSIONS.txt
           Compress-Archive -Path dist/Watchwell/runtime/* -DestinationPath runtime.zip -CompressionLevel Optimal
 

@@ -226,9 +226,10 @@ pub fn tools_dir() -> Option<PathBuf> {
 fn tool(name: &str) -> Option<PathBuf> {
     let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
     if let Some(d) = tools_dir() {
-        let p = d.join(&file);
-        if p.exists() {
-            return Some(p);
+        for p in [d.join(&file), d.join(name.replace('-', "")).join(&file), d.join(name.replace('-', "")).join("yt-dlp_win").join(&file)] {
+            if p.exists() {
+                return Some(p);
+            }
         }
     }
     // Fall back to PATH.
