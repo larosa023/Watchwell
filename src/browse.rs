@@ -1,0 +1,241 @@
+//! Browsing state (home shelves, live, search, channels, watch-page extras, comments)
+//! loaded on background threads.
+
+use crate::innertube::{self, Comment, Shelf, WatchExtras};
+use crate::youtube::{self, ChannelPage, VideoCard};
+use eframe::egui;
+use std::collections::HashMap;
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+#[derive(Default)]
+pub struct Load<T> {
+    pub data: Option<T>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+impl<T> Load<T> {
+    fn set(&mut self, r: Result<T, String>) {
+        self.loading = false;
+        match r {
+            Ok(d) => {
+                self.data = Some(d);
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+}
+
+enum Msg {
+    Home(Result<Vec<Shelf>, String>),
+    Topic(String, Result<Vec<Shelf>, String>),
+    Search(u64, Result<Vec<VideoCard>, String>),
+    Watch(String, Result<WatchExtras, String>),
+    Comments(String, bool, Result<(Vec<Comment>, Option<String>), String>),
+    Channel(String, String, Result<ChannelPage, String>),
+}
+
+#[derive(Default)]
+pub struct CommentsState {
+    pub items: Vec<Comment>,
+    pub next: Option<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+pub struct Browse {
+    pub home: Load<Vec<Shelf>>,
+    pub topics: HashMap<String, Load<Vec<Shelf>>>,
+    pub search: Load<Vec<VideoCard>>,
+    pub search_query: String,
+    search_seq: u64,
+    pub watch: HashMap<String, Load<WatchExtras>>,
+    pub comments: HashMap<String, CommentsState>,
+    pub channels: HashMap<(String, String), Load<ChannelPage>>,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    ctx: egui::Context,
+}
+
+impl Browse {
+    pub fn new(ctx: &egui::Context) -> Self {
+        let (tx, rx) = channel();
+        Browse {
+            home: Default::default(),
+            topics: HashMap::new(),
+            search: Default::default(),
+            search_query: String::new(),
+            search_seq: 0,
+            watch: HashMap::new(),
+            comments: HashMap::new(),
+            channels: HashMap::new(),
+            tx,
+            rx,
+            ctx: ctx.clone(),
+        }
+    }
+
+    fn spawn(&self, f: impl FnOnce() -> Msg + Send + 'static) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+            ctx.request_repaint();
+        });
+    }
+
+    /// Signed-out home: YouTube's own home feed if it returns anything, otherwise
+    /// "Live now" plus top shelves from the Gaming/Music/Sports/News destinations.
+    pub fn load_home(&mut self, force: bool) {
+        if self.home.loading || (self.home.data.is_some() && !force) {
+            return;
+        }
+        self.home.loading = true;
+        self.spawn(|| {
+            let mut shelves: Vec<Shelf> = innertube::browse_shelves("FEwhat_to_watch").unwrap_or_default();
+            shelves.retain(|s| s.videos.len() >= 3);
+            if shelves.iter().map(|s| s.videos.len()).sum::<usize>() < 12 {
+                let handles: Vec<_> = innertube::DESTINATIONS
+                    .iter()
+                    .map(|(name, id)| {
+                        let (name, id) = (name.to_string(), id.to_string());
+                        std::thread::spawn(move || (name, innertube::browse_shelves(&id)))
+                    })
+                    .collect();
+                for h in handles {
+                    if let Ok((name, Ok(sh))) = h.join() {
+                        // Take the first two shelves from each destination.
+                        for mut s in sh.into_iter().filter(|s| s.videos.len() >= 3).take(2) {
+                            s.title = if s.title.is_empty() { name.clone() } else { format!("{name} · {}", s.title) };
+                            s.videos.truncate(12);
+                            shelves.push(s);
+                        }
+                    }
+                }
+            }
+            if shelves.is_empty() {
+                Msg::Home(Err("YouTube didn't return a home feed. Try Search, or sign in for your subscriptions.".into()))
+            } else {
+                Msg::Home(Ok(shelves))
+            }
+        });
+    }
+
+    /// A destination page such as "Live" (all shelves).
+    pub fn load_topic(&mut self, name: &str) {
+        let e = self.topics.entry(name.to_string()).or_default();
+        if e.loading || e.data.is_some() {
+            return;
+        }
+        e.loading = true;
+        let Some((_, id)) = innertube::DESTINATIONS.iter().find(|(n, _)| *n == name) else { return };
+        let (n, id) = (name.to_string(), id.to_string());
+        self.spawn(move || Msg::Topic(n, innertube::browse_shelves(&id).map_err(|e| e.to_string())));
+    }
+
+    pub fn run_search(&mut self, q: &str) {
+        let q = q.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        self.search_query = q.clone();
+        self.search_seq += 1;
+        let seq = self.search_seq;
+        self.search.loading = true;
+        self.spawn(move || {
+            // InnerTube is ~10x faster than spawning yt-dlp; fall back if it fails.
+            let r = match innertube::search(&q) {
+                Ok(v) if !v.is_empty() => Ok(v),
+                _ => youtube::search(&q, 40).map_err(|e| e.to_string()),
+            };
+            Msg::Search(seq, r)
+        });
+    }
+
+    pub fn load_watch(&mut self, video_id: &str) {
+        if video_id.is_empty() || video_id.contains('/') {
+            return;
+        }
+        let e = self.watch.entry(video_id.to_string()).or_default();
+        if e.loading || e.data.is_some() || e.error.is_some() {
+            return;
+        }
+        e.loading = true;
+        let id = video_id.to_string();
+        self.spawn(move || {
+            let r = innertube::watch_next(&id).map_err(|e| e.to_string());
+            Msg::Watch(id, r)
+        });
+    }
+
+    pub fn load_comments(&mut self, video_id: &str, more: bool) {
+        let token = {
+            let w = self.watch.get(video_id).and_then(|w| w.data.as_ref());
+            let c = self.comments.entry(video_id.to_string()).or_default();
+            if c.loading {
+                return;
+            }
+            let t = if more { c.next.clone() } else if c.items.is_empty() && c.error.is_none() { w.and_then(|w| w.comments_token.clone()) } else { None };
+            match t {
+                Some(t) => {
+                    c.loading = true;
+                    t
+                }
+                None => return,
+            }
+        };
+        let id = video_id.to_string();
+        self.spawn(move || {
+            let r = innertube::comments(&token).map_err(|e| e.to_string());
+            Msg::Comments(id, more, r)
+        });
+    }
+
+    pub fn load_channel(&mut self, id: &str, tab: &str) {
+        let key = (id.to_string(), tab.to_string());
+        let e = self.channels.entry(key).or_default();
+        if e.loading || e.data.is_some() {
+            return;
+        }
+        e.loading = true;
+        let (id, tab) = (id.to_string(), tab.to_string());
+        self.spawn(move || {
+            let r = youtube::channel_tab(&id, &tab).map_err(|e| e.to_string());
+            Msg::Channel(id, tab, r)
+        });
+    }
+
+    pub fn update(&mut self) {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Home(r) => self.home.set(r),
+                Msg::Topic(n, r) => self.topics.entry(n).or_default().set(r),
+                Msg::Search(seq, r) => {
+                    if seq == self.search_seq {
+                        self.search.set(r)
+                    }
+                }
+                Msg::Watch(id, r) => {
+                    self.watch.entry(id.clone()).or_default().set(r);
+                    // Kick off the first page of comments automatically.
+                    self.load_comments(&id, false);
+                }
+                Msg::Comments(id, more, r) => {
+                    let c = self.comments.entry(id).or_default();
+                    c.loading = false;
+                    match r {
+                        Ok((items, next)) => {
+                            if !more {
+                                c.items.clear();
+                            }
+                            c.items.extend(items);
+                            c.next = next;
+                        }
+                        Err(e) => c.error = Some(e),
+                    }
+                }
+                Msg::Channel(id, tab, r) => self.channels.entry((id, tab)).or_default().set(r),
+            }
+        }
+    }
+}

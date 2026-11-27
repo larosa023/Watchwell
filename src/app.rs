@@ -14,7 +14,11 @@ use std::time::Instant;
 pub enum Page {
     Watch,
     Home,
+    Live,
+    Subscriptions,
     Search,
+    Channel(String, String, String),
+    History,
     Playlists,
     Playlist(String, String),
     Liked,
@@ -25,6 +29,7 @@ pub enum Page {
 pub struct Settings {
     pub google: crate::auth::ClientConfig,
     pub show_chat: bool,
+    pub autoplay: bool,
     pub theme: ThemeMode,
     pub accent: [u8; 3],
     pub playback: PlaybackPrefs,
@@ -34,6 +39,10 @@ pub struct Settings {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RecentItem {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub channel_id: Option<String>,
     pub url: String,
     pub title: String,
     pub channel: String,
@@ -50,6 +59,7 @@ impl Default for Settings {
             recent: vec![],
             google: Default::default(),
             show_chat: true,
+            autoplay: true,
         }
     }
 }
@@ -81,11 +91,15 @@ pub struct WatchwellApp {
     pub(crate) player: Result<Player, String>,
     pub(crate) link: String,
     link_error: Option<String>,
-    fullscreen: bool,
+    pub(crate) fullscreen: bool,
     pub(crate) show_settings: bool,
     pub(crate) page: Page,
     pub(crate) account: crate::account::Account,
     pub(crate) search_text: String,
+    pub(crate) browse: crate::browse::Browse,
+    pub(crate) watching: Option<crate::youtube::VideoCard>,
+    pub(crate) show_desc: bool,
+    pub(crate) autoplayed_from: Option<String>,
     last_pointer_move: Instant,
     last_pointer_pos: Option<egui::Pos2>,
     seek_drag: Option<f64>,
@@ -125,9 +139,13 @@ impl WatchwellApp {
             upd_tx,
             upd_rx,
             applied_theme: Some((settings.theme, settings.accent)),
-            page: Page::Watch,
+            page: Page::Home,
             account,
             search_text: String::new(),
+            browse: crate::browse::Browse::new(&cc.egui_ctx),
+            watching: None,
+            show_desc: false,
+            autoplayed_from: None,
             settings,
             player,
             link: String::new(),
@@ -157,15 +175,20 @@ impl WatchwellApp {
         match extract::normalize_input(&self.link) {
             Some(url) => {
                 self.page = Page::Watch;
+                self.watching = None;
+                self.show_desc = false;
                 if let Ok(p) = &mut self.player {
                     p.open(&url, None, None, &self.settings.playback);
                 }
+                if let Some(id) = extract::video_id_from_url(&url) {
+                    self.browse.load_watch(&id);
+                }
             }
             None if !self.link.trim().is_empty() => {
-                // Not a link: treat it as a search.
+                // Not a link: search, like YouTube's search box.
                 self.search_text = self.link.trim().to_string();
                 let q = self.search_text.clone();
-                self.account.run_search(&q);
+                self.browse.run_search(&q);
                 self.page = Page::Search;
             }
             None => {}
@@ -428,12 +451,12 @@ impl WatchwellApp {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.link)
                             .id(egui::Id::unique("link-field"))
-                            .hint_text("Paste a YouTube link or search  (Ctrl+L)")
+                            .hint_text("Search YouTube or paste a link  (Ctrl+L)")
                             .desired_width(field_w)
                             .margin(egui::Margin::symmetric(10, 7)),
                     );
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    let is_link = extract::normalize_input(&self.link).is_some() || self.link.trim().is_empty();
+                    let is_link = extract::normalize_input(&self.link).is_some();
                     let play = if is_link {
                         icons::pill(ui, Icon::Play, "Play", pal.accent, pal.on_accent)
                     } else {
@@ -491,7 +514,7 @@ impl WatchwellApp {
             });
     }
 
-    fn video_area(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn video_area(&mut self, ui: &mut egui::Ui) {
         let dark = theme::is_dark(ui.ctx());
         let pal = theme::palette(dark, self.settings.accent);
         let rect = ui.max_rect();
@@ -593,7 +616,14 @@ impl WatchwellApp {
                     self.settings.recent.retain(|r| &r.url != url);
                     self.settings.recent.insert(
                         0,
-                        RecentItem { url: url.clone(), title: info.title.clone(), channel: info.author(), live: info.live() },
+                        RecentItem {
+                            id: (info.id.len() == 11).then(|| info.id.clone()),
+                            channel_id: info.channel_id.clone(),
+                            url: url.clone(),
+                            title: info.title.clone(),
+                            channel: info.author(),
+                            live: info.live(),
+                        },
                     );
                     self.settings.recent.truncate(20);
                 }
@@ -919,7 +949,13 @@ impl eframe::App for WatchwellApp {
         self.account.chat_for(vid.as_deref());
         let chat_visible = live && self.settings.show_chat && self.page == Page::Watch && !self.fullscreen;
         self.account.update(chat_visible);
+        self.browse.update();
+        self.maybe_autoplay();
 
+        // Nothing playing: the watch page falls back to Home, like YouTube.
+        if self.page == Page::Watch && matches!(self.player.as_ref().map(|p| p.status.clone()), Ok(Status::Idle)) {
+            self.page = Page::Home;
+        }
         if self.fullscreen {
             self.page = Page::Watch;
         } else {
@@ -927,13 +963,7 @@ impl eframe::App for WatchwellApp {
             self.nav_rail(ui, &pal);
         }
         if self.page == Page::Watch {
-            if !self.fullscreen {
-                self.info_strip(ui);
-            }
-            if chat_visible {
-                self.chat_panel(ui, &pal);
-            }
-            egui::CentralPanel::no_frame().show(ui, |ui| self.video_area(ui));
+            self.watch_page(ui);
         } else {
             self.mini_player(ui, &pal);
             self.library_page(ui);

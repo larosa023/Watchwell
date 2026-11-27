@@ -88,6 +88,13 @@ jobs:
           Get-ChildItem -Recurse "$env:APPDATA/Watchwell" -Filter watchwell.log -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName | Select-Object -Last 40 }
           exit $failed
 
+      - name: Probe YouTube browse APIs (informational)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $env:PATH = "$PWD\test\runtime;$env:PATH"
+          test/Watchwell.exe --probe | Tee-Object probe.txt
+
       - name: Package
         shell: pwsh
         run: |
@@ -126,3 +133,4 @@ jobs:
             Watchwell-windows-x64.zip.sha256
             Watchwell-windows-x64.zip.sig
             selftest-*.json
+            probe.txt

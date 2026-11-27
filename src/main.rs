@@ -2,6 +2,9 @@
 
 mod account;
 mod app;
+mod browse;
+mod innertube;
+mod watch;
 mod pages;
 mod auth;
 mod net;
@@ -61,9 +64,48 @@ fn init_logging() {
     b.init();
 }
 
+/// `--probe`: exercise the browse APIs against live YouTube and print a summary.
+fn probe() {
+    let out = |name: &str, v: serde_json::Value| println!("== {name}\n{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+    let shelves = |r: anyhow::Result<Vec<innertube::Shelf>>| match r {
+        Ok(s) => serde_json::json!(s.iter().map(|s| serde_json::json!({"title": s.title, "count": s.videos.len(),
+            "first": s.videos.first().map(|v| format!("{} | {} | {:?} | live={} | dur={:?} | ch={:?}", v.title, v.channel, v.meta, v.live, v.duration, v.channel_id))})).collect::<Vec<_>>()),
+        Err(e) => serde_json::json!({"error": e.to_string()}),
+    };
+    out("home FEwhat_to_watch", shelves(innertube::browse_shelves("FEwhat_to_watch")));
+    for (n, id) in innertube::DESTINATIONS {
+        out(&format!("destination {n}"), shelves(innertube::browse_shelves(id)));
+    }
+    match innertube::search("lofi hip hop") {
+        Ok(v) => out("search", serde_json::json!({"count": v.len(), "first3": v.iter().take(3).map(|c| format!("{} | {} | {:?} | live={}", c.title, c.channel, c.meta, c.live)).collect::<Vec<_>>()})),
+        Err(e) => out("search", serde_json::json!({"error": e.to_string()})),
+    }
+    match innertube::watch_next("aqz-KE-bpKQ") {
+        Ok(w) => {
+            out("watch_next", serde_json::json!({"related": w.related.len(), "first": w.related.first().map(|c| format!("{} | {} | {:?}", c.title, c.channel, c.meta)),
+                "avatar": w.channel_avatar, "subs": w.subscriber_text, "date": w.date_text, "comment_count": w.comment_count, "has_comments_token": w.comments_token.is_some()}));
+            if let Some(t) = w.comments_token {
+                match innertube::comments(&t) {
+                    Ok((c, next)) => out("comments", serde_json::json!({"count": c.len(), "next": next.is_some(), "first": c.first().map(|c| format!("{} | {} | {} | likes {} | replies {}", c.author, c.published, c.text.chars().take(80).collect::<String>(), c.likes, c.replies))})),
+                    Err(e) => out("comments", serde_json::json!({"error": e.to_string()})),
+                }
+            }
+        }
+        Err(e) => out("watch_next", serde_json::json!({"error": e.to_string()})),
+    }
+    match youtube::channel_tab("UCBR8-60-B28hp2BmDPdntcQ", "videos") {
+        Ok(c) => out("channel", serde_json::json!({"title": c.title, "followers": c.followers, "avatar": c.avatar.is_some(), "banner": c.banner.is_some(), "videos": c.videos.len()})),
+        Err(e) => out("channel", serde_json::json!({"error": e.to_string()})),
+    }
+}
+
 fn main() {
     init_logging();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|a| a == "--probe").unwrap_or(false) {
+        probe();
+        return;
+    }
     let mut url = None;
     let mut selftest = None;
     let mut i = 0;

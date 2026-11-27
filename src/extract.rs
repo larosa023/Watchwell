@@ -84,6 +84,14 @@ pub struct VideoInfo {
     pub view_count: Option<u64>,
     #[serde(default)]
     pub concurrent_view_count: Option<u64>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub like_count: Option<u64>,
+    #[serde(default)]
+    pub channel_follower_count: Option<u64>,
+    #[serde(default)]
+    pub upload_date: Option<String>,
 }
 
 impl VideoInfo {
@@ -245,6 +253,26 @@ pub fn normalize_input(s: &str) -> Option<String> {
     None
 }
 
+/// Pull an 11-character video id out of a YouTube URL (watch?v=, youtu.be/, /live/, /shorts/).
+pub fn video_id_from_url(u: &str) -> Option<String> {
+    let ok = |s: &str| s.len() == 11 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if let Some(i) = u.find("v=") {
+        let id: String = u[i + 2..].chars().take_while(|c| *c != '&' && *c != '#').collect();
+        if ok(&id) {
+            return Some(id);
+        }
+    }
+    for pre in ["youtu.be/", "/live/", "/shorts/", "/embed/"] {
+        if let Some(i) = u.find(pre) {
+            let id: String = u[i + pre.len()..].chars().take_while(|c| *c != '?' && *c != '&' && *c != '/').collect();
+            if ok(&id) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
 pub struct Extracted {
     pub info: VideoInfo,
     pub took: Duration,
@@ -309,6 +337,14 @@ pub fn extract(url: &str, cookies_browser: Option<&str>) -> Result<Extracted> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ids() {
+        assert_eq!(video_id_from_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=1").as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(video_id_from_url("https://youtu.be/dQw4w9WgXcQ?si=x").as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(video_id_from_url("https://www.youtube.com/live/dQw4w9WgXcQ").as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(video_id_from_url("https://www.youtube.com/@x/live"), None);
+    }
 
     #[test]
     fn normalize() {

@@ -19,6 +19,8 @@ pub struct VideoCard {
     pub duration: Option<f64>,
     pub live: bool,
     pub views: Option<u64>,
+    /// Pre-formatted "1.2M views · 3 days ago" line from YouTube, when available.
+    pub meta: Option<String>,
 }
 
 impl VideoCard {
@@ -165,6 +167,7 @@ pub fn liked(sess: &Session) -> Result<Vec<VideoCard>> {
             duration: parse_iso_duration(&s(it, "/contentDetails/duration")),
             live: s(it, "/snippet/liveBroadcastContent") == "live",
             views: None,
+            meta: None,
         })
         .collect())
 }
@@ -226,6 +229,67 @@ pub fn parse_rss(xml: &str) -> Vec<VideoCard> {
         .collect()
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ChannelPage {
+    pub id: String,
+    pub title: String,
+    pub followers: Option<u64>,
+    pub avatar: Option<String>,
+    pub banner: Option<String>,
+    pub description: String,
+    pub videos: Vec<VideoCard>,
+}
+
+/// A channel tab ("videos", "streams", "shorts") via yt-dlp flat listing.
+pub fn channel_tab(channel_id: &str, tab: &str) -> Result<ChannelPage> {
+    let ytdlp = ytdlp_path().ok_or_else(|| anyhow!("yt-dlp not found"))?;
+    let url = if channel_id.starts_with("UC") {
+        format!("https://www.youtube.com/channel/{channel_id}/{tab}")
+    } else {
+        format!("https://www.youtube.com/{}/{tab}", channel_id.trim_end_matches('/'))
+    };
+    let out = hidden_command(&ytdlp)
+        .args(["-J", "--flat-playlist", "--no-warnings", "--playlist-end", "60"])
+        .arg(&url)
+        .output()?;
+    if !out.status.success() {
+        return Err(anyhow!("{}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("channel failed")));
+    }
+    let v: Value = serde_json::from_slice(&out.stdout)?;
+    let thumbs = v["thumbnails"].as_array().cloned().unwrap_or_default();
+    let pick = |id: &str| thumbs.iter().find(|t| t["id"].as_str() == Some(id)).and_then(|t| t["url"].as_str()).map(String::from);
+    let title = v["channel"].as_str().or(v["uploader"].as_str()).or(v["title"].as_str()).unwrap_or_default();
+    let title = title.trim_end_matches(&format!(" - {}", tab.chars().next().map(|c| c.to_uppercase().collect::<String>() + &tab[1..]).unwrap_or_default())).to_string();
+    let videos = v["entries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|e| {
+            Some(VideoCard {
+                id: e["id"].as_str()?.to_string(),
+                title: e["title"].as_str().unwrap_or_default().to_string(),
+                channel: title.clone(),
+                channel_id: v["channel_id"].as_str().map(String::from),
+                published: None,
+                duration: e["duration"].as_f64(),
+                live: e["live_status"].as_str() == Some("is_live"),
+                views: e["view_count"].as_u64(),
+                meta: None,
+            })
+        })
+        .collect();
+    Ok(ChannelPage {
+        id: v["channel_id"].as_str().unwrap_or(channel_id).to_string(),
+        title,
+        followers: v["channel_follower_count"].as_u64(),
+        avatar: pick("avatar_uncropped").or_else(|| thumbs.iter().rev().find(|t| t["width"].as_u64() == t["height"].as_u64()).and_then(|t| t["url"].as_str()).map(String::from)),
+        banner: pick("banner_uncropped"),
+        description: v["description"].as_str().unwrap_or_default().to_string(),
+        videos,
+    })
+}
+
 /// Search via yt-dlp (no API key or quota needed, works signed out).
 pub fn search(q: &str, n: u32) -> Result<Vec<VideoCard>> {
     let ytdlp = ytdlp_path().ok_or_else(|| anyhow!("yt-dlp not found"))?;
@@ -253,6 +317,7 @@ pub fn search(q: &str, n: u32) -> Result<Vec<VideoCard>> {
                 duration: e["duration"].as_f64(),
                 live: e["live_status"].as_str() == Some("is_live"),
                 views: e["view_count"].as_u64(),
+                meta: None,
             })
         })
         .collect())
