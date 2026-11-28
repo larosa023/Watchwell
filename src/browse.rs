@@ -386,3 +386,68 @@ fn demo_shelves() -> Vec<Shelf> {
         Shelf { title: "News · Top stories".into(), videos: demo_cards(8, 30) },
     ]
 }
+
+/// Search-as-you-type suggestions (YouTube's public suggest endpoint).
+#[derive(Default)]
+pub struct Suggest {
+    pub query: String,
+    pub items: Vec<String>,
+    pub selected: Option<usize>,
+    pending: Option<(String, std::time::Instant)>,
+    rx: Option<std::sync::mpsc::Receiver<(String, Vec<String>)>>,
+}
+
+impl Suggest {
+    /// Call every frame with the current text; fetches after a short pause in typing.
+    pub fn tick(&mut self, text: &str, ctx: &eframe::egui::Context) {
+        let t = text.trim();
+        if let Some(rx) = &self.rx {
+            if let Ok((q, items)) = rx.try_recv() {
+                if q == t {
+                    self.items = items;
+                    self.selected = None;
+                }
+                self.rx = None;
+            }
+        }
+        if t.is_empty() || t.starts_with("http") {
+            self.items.clear();
+            self.query.clear();
+            self.pending = None;
+            return;
+        }
+        if t != self.query {
+            self.query = t.to_string();
+            self.pending = Some((t.to_string(), std::time::Instant::now()));
+        }
+        if let Some((q, at)) = &self.pending {
+            if at.elapsed().as_millis() >= 110 {
+                let q = q.clone();
+                self.pending = None;
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.rx = Some(rx);
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let items = fetch_suggestions(&q);
+                    let _ = tx.send((q, items));
+                    ctx.request_repaint();
+                });
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            }
+        }
+    }
+}
+
+pub fn fetch_suggestions(q: &str) -> Vec<String> {
+    let url = format!(
+        "https://suggestqueries-clients6.youtube.com/complete/search?client=firefox&ds=yt&hl=en&q={}",
+        crate::net::urlencode(q)
+    );
+    crate::net::get_text(&url)
+        .ok()
+        .and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.get(1).and_then(|a| a.as_array()).cloned())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(8).collect())
+        .unwrap_or_default()
+}

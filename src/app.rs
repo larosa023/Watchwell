@@ -3,7 +3,7 @@
 use crate::extract::{self, Quality};
 use crate::icons::{self, Icon};
 use crate::player::{LiveDelay, PlaybackPrefs, Player, Status};
-use crate::theme::{self, ThemeMode, ACCENTS};
+use crate::theme::{self, Palette, ThemeMode, ACCENTS};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Key, Layout, Rect, RichText, Sense, Stroke, UiBuilder,
     Vec2,
@@ -23,6 +23,7 @@ pub enum Page {
     Playlists,
     Playlist(String, String),
     Liked,
+    Settings,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -31,6 +32,8 @@ pub struct Settings {
     pub google: crate::auth::ClientConfig,
     pub show_chat: bool,
     pub autoplay: bool,
+    #[serde(default)]
+    pub theater: bool,
     pub theme: ThemeMode,
     pub accent: [u8; 3],
     pub playback: PlaybackPrefs,
@@ -70,6 +73,7 @@ impl Default for Settings {
             google: Default::default(),
             show_chat: true,
             autoplay: true,
+            theater: false,
         }
     }
 }
@@ -93,6 +97,14 @@ enum UpdMsg {
     YtDlp(String),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PMenu {
+    Main,
+    Quality,
+    Speed,
+    Delay,
+}
+
 pub struct WatchwellApp {
     pub(crate) upd: UpdateUi,
     upd_tx: std::sync::mpsc::Sender<UpdMsg>,
@@ -111,6 +123,10 @@ pub struct WatchwellApp {
     pub(crate) show_desc: bool,
     pub(crate) autoplayed_from: Option<String>,
     pub(crate) home_chip: usize,
+    player_menu: Option<PMenu>,
+    toast: Option<(String, std::time::Instant)>,
+    suggest: crate::browse::Suggest,
+    suggest_hover: bool,
     last_pointer_move: Instant,
     last_pointer_pos: Option<egui::Pos2>,
     seek_drag: Option<f64>,
@@ -142,6 +158,7 @@ impl WatchwellApp {
         let account = crate::account::Account::new(&cc.egui_ctx, &settings.google);
         if let Ok(p) = &player {
             p.set_pixel_check(pixcheck);
+            p.set_enhanced(settings.playback.enhanced);
         }
         if let Err(e) = &player {
             log::error!("player init failed: {e}");
@@ -161,6 +178,10 @@ impl WatchwellApp {
             show_desc: false,
             autoplayed_from: None,
             home_chip: 0,
+            player_menu: None,
+            toast: None,
+            suggest: Default::default(),
+            suggest_hover: false,
             settings,
             player,
             link: String::new(),
@@ -219,6 +240,21 @@ impl WatchwellApp {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        let (j, lk, t, faster, slower, digit) = ctx.input(|i| {
+            let shift = i.modifiers.shift;
+            let digits = [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+            (
+                i.key_pressed(Key::J),
+                i.key_pressed(Key::L) && !i.modifiers.command,
+                i.key_pressed(Key::T),
+                (shift && i.key_pressed(Key::Period)) || i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == ">")),
+                (shift && i.key_pressed(Key::Comma)) || i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == "<")),
+                if i.modifiers.any() { None } else { digits.iter().position(|k| i.key_pressed(*k)) },
+            )
+        });
+        if t && !self.fullscreen {
+            self.settings.theater = !self.settings.theater;
+        }
         let (space, f, esc, left, right, up, down, m, l, s) = ctx.input(|i| {
             (
                 i.key_pressed(Key::Space) || i.key_pressed(Key::K),
@@ -251,6 +287,26 @@ impl WatchwellApp {
             p.toggle_pause();
         }
         if !p.is_live() && p.has_media() {
+            if j {
+                p.seek_rel(-10.0);
+            }
+            if lk {
+                p.seek_rel(10.0);
+            }
+            if let Some(d) = digit {
+                if p.duration > 0.0 {
+                    p.seek_abs(p.duration * d as f64 / 10.0);
+                }
+            }
+            if faster || slower {
+                let cur = self.settings.playback.speed;
+                let sp = crate::player::SPEEDS;
+                let idx = sp.iter().position(|x| (x - cur).abs() < 0.01).unwrap_or(3);
+                let ni = if faster { (idx + 1).min(sp.len() - 1) } else { idx.saturating_sub(1) };
+                self.settings.playback.speed = sp[ni];
+                p.set_speed(sp[ni]);
+                self.toast = Some((format!("Speed {}", fmt_speed(sp[ni])), std::time::Instant::now()));
+            }
             if left {
                 p.seek_rel(-5.0);
             }
@@ -509,8 +565,70 @@ impl WatchwellApp {
                             .font(FontId::proportional(14.0)),
                     );
                     submit = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if resp.has_focus() {
+                        let n = self.suggest.items.len();
+                        if n > 0 {
+                            let (dn, up) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::ArrowDown), i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)));
+                            if dn {
+                                self.suggest.selected = Some(self.suggest.selected.map(|x| (x + 1) % n).unwrap_or(0));
+                            }
+                            if up {
+                                self.suggest.selected = Some(self.suggest.selected.map(|x| (x + n - 1) % n).unwrap_or(n - 1));
+                            }
+                        }
+                    }
                 });
+                let focused_now = ui.memory(|m| m.has_focus(egui::Id::unique("link-field")));
+                if focused_now {
+                    let text = self.link.clone();
+                    self.suggest.tick(&text, ui.ctx());
+                }
                 if submit {
+                    if let Some(i) = self.suggest.selected.take() {
+                        if let Some(q) = self.suggest.items.get(i) {
+                            self.link = q.clone();
+                        }
+                    }
+                    self.suggest.items.clear();
+                    self.play_link();
+                }
+                // Suggestions dropdown
+                let mut pick: Option<String> = None;
+                if (focused_now || self.suggest_hover) && !self.suggest.items.is_empty() && !self.link.trim().is_empty() {
+                    let row_h = 36.0;
+                    let drop = Rect::from_min_size(egui::pos2(pill.left(), pill.bottom() + 6.0), Vec2::new(pill.width(), row_h * self.suggest.items.len() as f32 + 12.0));
+                    let items = self.suggest.items.clone();
+                    let sel = self.suggest.selected;
+                    let mut hover_any = false;
+                    egui::Area::new(egui::Id::unique("suggest"))
+                        .fixed_pos(drop.min)
+                        .order(egui::Order::Foreground)
+                        .show(ui.ctx(), |ui| {
+                            ui.painter().rect_filled(drop.expand(1.0), CornerRadius::same(14), pal.border);
+                            ui.painter().rect_filled(drop, CornerRadius::same(13), pal.surface);
+                            ui.allocate_exact_size(drop.size(), Sense::hover());
+                            for (i, q) in items.iter().enumerate() {
+                                let r = Rect::from_min_size(egui::pos2(drop.left() + 6.0, drop.top() + 6.0 + i as f32 * row_h), Vec2::new(drop.width() - 12.0, row_h));
+                                let resp = ui.interact(r, egui::Id::unique("sugg").with(i), Sense::click());
+                                if resp.hovered() {
+                                    hover_any = true;
+                                }
+                                if resp.hovered() || sel == Some(i) {
+                                    ui.painter().rect_filled(r, CornerRadius::same(8), pal.surface2);
+                                }
+                                icons::paint(ui.painter(), Rect::from_center_size(r.left_center() + Vec2::new(16.0, 0.0), Vec2::splat(14.0)), Icon::Search, pal.muted);
+                                ui.painter().text(r.left_center() + Vec2::new(36.0, 0.0), Align2::LEFT_CENTER, q, theme::semibold(14.0), pal.text);
+                                if resp.clicked() {
+                                    pick = Some(q.clone());
+                                }
+                            }
+                        });
+                    self.suggest_hover = hover_any;
+                }
+                if let Some(q) = pick {
+                    self.link = q;
+                    self.suggest.items.clear();
+                    self.suggest_hover = false;
                     self.play_link();
                 }
 
@@ -547,17 +665,17 @@ impl WatchwellApp {
                     let tip = if self.account.signed_in() { "Account" } else { "Sign in" };
                     if aresp.on_hover_text(tip).clicked() {
                         if self.account.signed_in() {
-                            self.show_settings = true;
+                            self.page = Page::Settings;
                         } else {
                             self.account.sign_in(&self.settings.google);
                             if self.account.sign_in_error.is_some() {
-                                self.show_settings = true;
+                                self.page = Page::Settings;
                             }
                         }
                     }
                     ui.add_space(6.0);
                     if icons::button(ui, Icon::Settings, 17.0, pal.muted).on_hover_text("Settings").clicked() {
-                        self.show_settings = !self.show_settings;
+                        self.page = if self.page == Page::Settings { Page::Home } else { Page::Settings };
                     }
                     let c = if self.settings.show_stats { pal.accent } else { pal.muted };
                     if icons::button(ui, Icon::Stats, 17.0, c).on_hover_text("Playback health (I)").clicked() {
@@ -622,7 +740,12 @@ impl WatchwellApp {
             let on = !self.fullscreen;
             set_fs(&mut self.fullscreen, ui.ctx(), on);
         } else if resp.clicked() && player.has_frame() {
-            player.toggle_pause();
+            let in_bar = resp.interact_pointer_pos().map(|p| p.y > rect.bottom() - 92.0).unwrap_or(false);
+            if self.player_menu.is_some() {
+                self.player_menu = None;
+            } else if !in_bar {
+                player.toggle_pause();
+            }
         }
 
         match player.status.clone() {
@@ -726,11 +849,24 @@ impl WatchwellApp {
         let idle = self.last_pointer_move.elapsed().as_secs_f32() > 2.5;
         let hovering = pos.map(|p| rect.contains(p)).unwrap_or(false);
         let show_controls =
-            !idle && (hovering || self.fullscreen) || player.paused() || !matches!(player.status, Status::Playing) || self.seek_drag.is_some();
+            self.player_menu.is_some() || !idle && (hovering || self.fullscreen) || player.paused() || !matches!(player.status, Status::Playing) || self.seek_drag.is_some();
         if show_controls {
             self.controls(ui, rect, &pal);
         } else if self.fullscreen && hovering {
             ui.ctx().set_cursor_icon(CursorIcon::None);
+        }
+        if let Some((msg, at)) = &self.toast {
+            let age = at.elapsed().as_secs_f32();
+            if age < 1.2 {
+                let a = ((1.2 - age) / 0.3).min(1.0);
+                let g = ui.painter().layout_no_wrap(msg.clone(), theme::semibold(16.0), Color32::from_white_alpha((255.0 * a) as u8));
+                let r = Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 48.0), g.size() + Vec2::new(28.0, 16.0));
+                ui.painter().rect_filled(r, CornerRadius::same(10), Color32::from_black_alpha((170.0 * a) as u8));
+                ui.painter().galley(r.min + Vec2::new(14.0, 8.0), g, Color32::WHITE);
+                ui.ctx().request_repaint();
+            } else {
+                self.toast = None;
+            }
         }
         if !idle {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
@@ -739,12 +875,12 @@ impl WatchwellApp {
 
     fn controls(&mut self, ui: &mut egui::Ui, video: Rect, pal: &theme::Palette) {
         let Ok(player) = &mut self.player else { return };
-        let h = 84.0;
+        let h = 92.0;
         let bar = Rect::from_min_max(egui::pos2(video.left(), video.bottom() - h), video.right_bottom());
         // Soft gradient scrim.
-        let scrim = Rect::from_min_max(egui::pos2(bar.left(), bar.top() - 40.0), bar.max);
+        let scrim = Rect::from_min_max(egui::pos2(bar.left(), bar.top() - 50.0), bar.max);
         let mut mesh = egui::Mesh::default();
-        let (top, bot) = (Color32::TRANSPARENT, Color32::from_black_alpha(200));
+        let (top, bot) = (Color32::TRANSPARENT, Color32::from_black_alpha(210));
         mesh.colored_vertex(scrim.left_top(), top);
         mesh.colored_vertex(scrim.right_top(), top);
         mesh.colored_vertex(scrim.left_bottom(), bot);
@@ -753,15 +889,14 @@ impl WatchwellApp {
         mesh.add_triangle(1, 2, 3);
         ui.painter().add(egui::Shape::mesh(mesh));
         let live = player.is_live();
-        let inner = bar.shrink2(Vec2::new(16.0, 10.0));
+        let inner = bar.shrink2(Vec2::new(18.0, 12.0));
+        let track = Rect::from_min_size(inner.left_top() + Vec2::new(0.0, 6.0), Vec2::new(inner.width(), 18.0));
 
         if live {
-            let line = Rect::from_min_size(inner.left_top() + Vec2::new(0.0, 10.0), Vec2::new(inner.width(), 3.0));
+            let line = Rect::from_center_size(track.center(), Vec2::new(track.width(), 3.0));
             ui.painter().rect_filled(line, CornerRadius::same(2), pal.danger);
-        }
-        // Seek bar (VOD) — shows played and buffered ranges.
-        if !live && player.duration > 0.0 {
-            let track = Rect::from_min_size(inner.left_top() + Vec2::new(0.0, 4.0), Vec2::new(inner.width(), 16.0));
+        } else if player.duration > 0.0 {
+            // Seek bar: played, buffered, hover time.
             let resp = ui.interact(track, egui::Id::unique("seek"), Sense::click_and_drag());
             let dur = player.duration;
             let frac_at = |x: f32| ((x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
@@ -777,115 +912,257 @@ impl WatchwellApp {
                 }
             }
             let pos = self.seek_drag.unwrap_or(player.time_pos);
-            let line_h = if resp.hovered() || self.seek_drag.is_some() { 6.0 } else { 4.0 };
+            let active = resp.hovered() || self.seek_drag.is_some();
+            let line_h = if active { 6.0 } else { 3.5 };
             let line = Rect::from_center_size(track.center(), Vec2::new(track.width(), line_h));
             let p = ui.painter();
-            p.rect_filled(line, CornerRadius::same(3), Color32::from_white_alpha(50));
+            p.rect_filled(line, CornerRadius::same(3), Color32::from_white_alpha(45));
             let buf_end = ((player.time_pos + player.stats.buffer_s) / dur).clamp(0.0, 1.0) as f32;
             p.rect_filled(
                 Rect::from_min_max(line.left_top(), egui::pos2(line.left() + line.width() * buf_end, line.bottom())),
                 CornerRadius::same(3),
-                Color32::from_white_alpha(90),
+                Color32::from_white_alpha(80),
             );
             let played = (pos / dur).clamp(0.0, 1.0) as f32;
             let px = line.left() + line.width() * played;
             p.rect_filled(Rect::from_min_max(line.left_top(), egui::pos2(px, line.bottom())), CornerRadius::same(3), pal.accent);
-            p.circle_filled(egui::pos2(px, line.center().y), line_h + 1.5, pal.accent);
+            if active {
+                p.circle_filled(egui::pos2(px, line.center().y), 7.0, pal.accent);
+            }
             if let Some(hp) = resp.hover_pos() {
                 let t = frac_at(hp.x) * dur;
-                p.text(
-                    egui::pos2(hp.x, track.top() - 6.0),
-                    Align2::CENTER_BOTTOM,
-                    fmt_time(t),
-                    FontId::proportional(12.0),
-                    Color32::WHITE,
-                );
+                let g = p.layout_no_wrap(fmt_time(t), theme::semibold(12.5), Color32::WHITE);
+                let r = Rect::from_center_size(egui::pos2(hp.x, track.top() - 16.0), g.size() + Vec2::new(14.0, 8.0));
+                p.rect_filled(r, CornerRadius::same(6), Color32::from_black_alpha(200));
+                p.galley(r.center() - g.size() / 2.0, g, Color32::WHITE);
             }
         }
 
-        let row = Rect::from_min_max(egui::pos2(inner.left(), inner.bottom() - 34.0), inner.right_bottom());
+        let row = Rect::from_min_max(egui::pos2(inner.left(), inner.bottom() - 36.0), inner.right_bottom());
         let mut reload_live = false;
         let mut new_quality: Option<Option<Quality>> = None;
         let mut toggle_fs = false;
+        let mut gear_rect = None;
         crate::theme::place(ui, UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
-            ui.visuals_mut().override_text_color = Some(Color32::WHITE);
-            ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            ui.spacing_mut().item_spacing.x = 4.0;
             let paused = player.paused();
-            if icons::button(ui, if paused { Icon::Play } else { Icon::Pause }, 22.0, Color32::WHITE).clicked() {
+            if icons::button(ui, if paused { Icon::Play } else { Icon::Pause }, 22.0, Color32::WHITE).on_hover_text("Play/Pause (K)").clicked() {
                 player.toggle_pause();
             }
             let pb = &mut self.settings.playback;
             let vi = if pb.muted || pb.volume == 0.0 { Icon::Muted } else { Icon::Volume };
-            if icons::button(ui, vi, 20.0, Color32::WHITE).clicked() {
+            if icons::button(ui, vi, 20.0, Color32::WHITE).on_hover_text("Mute (M)").clicked() {
                 pb.muted = !pb.muted;
                 player.set_muted(pb.muted);
             }
-            let vs = ui.add_sized([90.0, 18.0], egui::Slider::new(&mut pb.volume, 0.0..=130.0).show_value(false));
-            if vs.changed() {
-                player.set_volume(pb.volume);
-                if pb.muted {
-                    pb.muted = false;
-                    player.set_muted(false);
+            // Custom volume slider
+            let (vr, vresp) = ui.allocate_exact_size(Vec2::new(86.0, 24.0), Sense::click_and_drag());
+            let vline = Rect::from_center_size(vr.center(), Vec2::new(vr.width(), 4.0));
+            ui.painter().rect_filled(vline, CornerRadius::same(2), Color32::from_white_alpha(60));
+            let vf = if pb.muted { 0.0 } else { (pb.volume / 100.0).clamp(0.0, 1.0) as f32 };
+            ui.painter().rect_filled(Rect::from_min_size(vline.min, Vec2::new(vline.width() * vf, 4.0)), CornerRadius::same(2), Color32::WHITE);
+            ui.painter().circle_filled(egui::pos2(vline.left() + vline.width() * vf, vline.center().y), 6.0, Color32::WHITE);
+            if let Some(pp) = vresp.interact_pointer_pos() {
+                if vresp.dragged() || vresp.clicked() {
+                    pb.volume = (((pp.x - vline.left()) / vline.width()).clamp(0.0, 1.0) * 100.0) as f64;
+                    player.set_volume(pb.volume);
+                    if pb.muted {
+                        pb.muted = false;
+                        player.set_muted(false);
+                    }
                 }
             }
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             if live {
                 live_pill(ui, pal.danger);
+                ui.add_space(4.0);
                 let behind = self.settings.playback.live_delay;
-                let go_live = ui
-                    .add(egui::Button::new(RichText::new(format!("{} behind", behind.short())).color(Color32::from_gray(220))).frame(false))
-                    .on_hover_text("Click to rejoin the stream at your chosen delay");
-                if go_live.clicked() {
+                let txt = RichText::new(format!("{} behind", behind.short())).color(Color32::from_gray(225)).size(13.0);
+                if ui.add(egui::Button::new(txt).frame(false)).on_hover_text("Rejoin the stream at your chosen delay").clicked() {
                     reload_live = true;
                 }
             } else if player.duration > 0.0 {
                 ui.label(
                     RichText::new(format!("{} / {}", fmt_time(player.time_pos), fmt_time(player.duration)))
-                        .color(Color32::from_gray(220)),
+                        .size(13.0)
+                        .color(Color32::from_gray(225)),
                 );
+                if (self.settings.playback.speed - 1.0).abs() > 0.01 {
+                    ui.add_space(6.0);
+                    let g = ui.painter().layout_no_wrap(fmt_speed(self.settings.playback.speed), theme::semibold(12.0), Color32::WHITE);
+                    let (r, _) = ui.allocate_exact_size(g.size() + Vec2::new(12.0, 6.0), Sense::hover());
+                    ui.painter().rect_filled(r, CornerRadius::same(5), Color32::from_white_alpha(40));
+                    ui.painter().galley(r.min + Vec2::new(6.0, 3.0), g, Color32::WHITE);
+                }
             }
-
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 let fi = if self.fullscreen { Icon::ExitFullscreen } else { Icon::Fullscreen };
                 if icons::button(ui, fi, 20.0, Color32::WHITE).on_hover_text("Fullscreen (F)").clicked() {
                     toggle_fs = true;
                 }
-                // Quality
-                let cur = player.selection.as_ref().map(|s| s.quality.to_string()).unwrap_or_else(|| "Auto".into());
-                let qualities = player.info.as_ref().map(|i| i.qualities()).unwrap_or_default();
-                ui.menu_button(RichText::new(format!("{cur}")).color(Color32::WHITE).strong(), |ui| {
-                    ui.label(RichText::new("Quality").strong());
-                    if ui.button(format!("Auto (up to {}p)", self.settings.playback.max_height)).clicked() {
-                        new_quality = Some(None);
-                        ui.close();
+                if !self.fullscreen {
+                    let tc = if self.settings.theater { pal.accent } else { Color32::WHITE };
+                    if icons::button(ui, Icon::Theater, 20.0, tc).on_hover_text("Theater mode (T)").clicked() {
+                        self.settings.theater = !self.settings.theater;
                     }
-                    for q in &qualities {
-                        let selected = player.selection.as_ref().map(|s| s.quality == *q).unwrap_or(false);
-                        if ui.selectable_label(selected, q.to_string()).clicked() {
-                            new_quality = Some(Some(*q));
-                            ui.close();
-                        }
+                }
+                let open = self.player_menu.is_some();
+                let g = icons::button(ui, Icon::Settings, 20.0, if open { pal.accent } else { Color32::WHITE }).on_hover_text("Settings");
+                if g.clicked() {
+                    self.player_menu = if open { None } else { Some(PMenu::Main) };
+                    ui.ctx().request_repaint();
+                }
+                gear_rect = Some(g.rect);
+                // Current quality, as a compact label.
+                if let Some(sel) = &player.selection {
+                    let q = sel.quality;
+                    let txt = if q.height >= 720 { format!("{}{}", q.height, if q.height >= 1080 { " HD" } else { "" }) } else { q.height.to_string() };
+                    let lbl = ui.add(egui::Label::new(RichText::new(if q.height == 0 { String::new() } else { format!("{txt}p") }.replace(" HDp", "p HD")).font(theme::semibold(12.5)).color(Color32::from_gray(230))).sense(Sense::click()));
+                    if lbl.clicked() {
+                        self.player_menu = Some(PMenu::Quality);
                     }
-                });
+                }
                 if live {
+                    ui.add_space(8.0);
                     let chat_c = if self.settings.show_chat { pal.accent } else { Color32::WHITE };
-                    if ui.add(egui::Button::new(RichText::new("Chat").color(chat_c)).frame(false)).clicked() {
+                    if ui.add(egui::Button::new(RichText::new("Chat").size(13.0).color(chat_c)).frame(false)).clicked() {
                         self.settings.show_chat = !self.settings.show_chat;
                     }
-                    ui.menu_button(RichText::new("Live delay").color(Color32::WHITE), |ui| {
-                        ui.label(RichText::new("Play behind live").strong());
-                        ui.label(RichText::new("More delay = bigger buffer = fewer stalls").small());
-                        for d in LiveDelay::CHOICES {
-                            if ui.selectable_label(self.settings.playback.live_delay == d, d.label()).clicked() {
-                                self.settings.playback.live_delay = d;
-                                reload_live = true;
-                                ui.close();
-                            }
-                        }
-                    });
                 }
             });
         });
+
+        // Settings popup (YouTube-style): main list → sub-lists.
+        if let (Some(menu), Some(gear)) = (self.player_menu, gear_rect) {
+            let w = 260.0;
+            let items: Vec<(String, String, Option<PMenu>)> = match menu {
+                PMenu::Main => {
+                    let mut v = vec![(
+                        "Quality".to_string(),
+                        player.selection.as_ref().map(|s| s.quality.to_string()).unwrap_or_else(|| "Auto".into()),
+                        Some(PMenu::Quality),
+                    )];
+                    if live {
+                        v.push(("Live delay".into(), self.settings.playback.live_delay.short(), Some(PMenu::Delay)));
+                    } else {
+                        v.push(("Playback speed".into(), fmt_speed(self.settings.playback.speed), Some(PMenu::Speed)));
+                    }
+                    v.push(("Picture".into(), if self.settings.playback.enhanced { "Enhanced".into() } else { "Standard".into() }, None));
+                    v.push(("Stats for nerds".into(), if self.settings.show_stats { "On".into() } else { "Off".into() }, None));
+                    v
+                }
+                PMenu::Quality => {
+                    let mut v = vec![("Auto".to_string(), format!("up to {}p", self.settings.playback.max_height), None)];
+                    for q in player.info.as_ref().map(|i| i.qualities()).unwrap_or_default() {
+                        v.push((q.to_string(), if q.height >= 2160 { "4K".into() } else if q.height >= 1440 { "QHD".into() } else if q.height >= 720 { "HD".into() } else { String::new() }, None));
+                    }
+                    v
+                }
+                PMenu::Speed => crate::player::SPEEDS.iter().map(|s| (fmt_speed(*s), String::new(), None)).collect(),
+                PMenu::Delay => LiveDelay::CHOICES.iter().map(|d| (d.label(), String::new(), None)).collect(),
+            };
+            let row_h = 38.0;
+            let head_h = if menu == PMenu::Main { 8.0 } else { 44.0 };
+            let max_h = (video.height() - 130.0).max(160.0);
+            let h = (head_h + row_h * items.len() as f32 + 8.0).min(max_h);
+            let panel = Rect::from_min_size(egui::pos2((gear.right() - w).max(video.left() + 8.0), bar.top() - h + 4.0), Vec2::new(w, h));
+            let mut chosen: Option<usize> = None;
+            let mut back = false;
+            egui::Area::new(egui::Id::unique("player-menu"))
+                .fixed_pos(panel.min)
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    ui.painter().rect_filled(panel, CornerRadius::same(12), Color32::from_rgba_unmultiplied(22, 24, 28, 242));
+                    ui.painter().rect_stroke(panel, CornerRadius::same(12), Stroke::new(1.0, Color32::from_white_alpha(18)), egui::StrokeKind::Inside);
+                    let (_, _) = ui.allocate_exact_size(panel.size(), Sense::click());
+                    let mut y = panel.top() + 6.0;
+                    if menu != PMenu::Main {
+                        let hr = Rect::from_min_size(egui::pos2(panel.left() + 4.0, y), Vec2::new(w - 8.0, 36.0));
+                        let r = ui.interact(hr, egui::Id::unique("pm-back"), Sense::click());
+                        if r.hovered() {
+                            ui.painter().rect_filled(hr, CornerRadius::same(8), Color32::from_white_alpha(14));
+                        }
+                        let title = match menu {
+                            PMenu::Quality => "Quality",
+                            PMenu::Speed => "Playback speed",
+                            PMenu::Delay => "Play behind live",
+                            PMenu::Main => "",
+                        };
+                        ui.painter().text(hr.left_center() + Vec2::new(12.0, 0.0), Align2::LEFT_CENTER, format!("‹  {title}"), theme::semibold(14.0), Color32::WHITE);
+                        back = r.clicked();
+                        y += 38.0;
+                        ui.painter().hline(panel.x_range().shrink(8.0), y, Stroke::new(1.0, Color32::from_white_alpha(18)));
+                    }
+                    for (i, (label, value, _)) in items.iter().enumerate() {
+                        let ir = Rect::from_min_size(egui::pos2(panel.left() + 4.0, y + 2.0), Vec2::new(w - 8.0, row_h - 2.0));
+                        if ir.bottom() > panel.bottom() {
+                            break;
+                        }
+                        let r = ui.interact(ir, egui::Id::unique("pm-item").with((menu as u8, i)), Sense::click());
+                        let selected = match menu {
+                            PMenu::Quality => {
+                                (i == 0 && player.selection.as_ref().map(|s| s.quality.height >= self.settings.playback.max_height.min(1080)).unwrap_or(false) && false)
+                                    || player.selection.as_ref().map(|s| s.quality.to_string() == *label).unwrap_or(false)
+                            }
+                            PMenu::Speed => (crate::player::SPEEDS[i] - self.settings.playback.speed).abs() < 0.01,
+                            PMenu::Delay => LiveDelay::CHOICES[i] == self.settings.playback.live_delay,
+                            PMenu::Main => false,
+                        };
+                        if r.hovered() {
+                            ui.painter().rect_filled(ir, CornerRadius::same(8), Color32::from_white_alpha(14));
+                        }
+                        if selected {
+                            icons::paint(ui.painter(), Rect::from_center_size(ir.left_center() + Vec2::new(16.0, 0.0), Vec2::splat(12.0)), Icon::Check, pal.accent);
+                        }
+                        let lx = if menu == PMenu::Main { 12.0 } else { 32.0 };
+                        ui.painter().text(ir.left_center() + Vec2::new(lx, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(14.0), Color32::WHITE);
+                        if !value.is_empty() {
+                            let txt = if menu == PMenu::Main && items[i].2.is_some() { format!("{value}  ›") } else { value.clone() };
+                            ui.painter().text(ir.right_center() - Vec2::new(12.0, 0.0), Align2::RIGHT_CENTER, txt, FontId::proportional(13.0), Color32::from_gray(185));
+                        }
+                        if r.clicked() {
+                            chosen = Some(i);
+                        }
+                        y += row_h;
+                    }
+                });
+            if back {
+                self.player_menu = Some(PMenu::Main);
+            } else if let Some(i) = chosen {
+                match menu {
+                    PMenu::Main => match items[i].2 {
+                        Some(sub) => self.player_menu = Some(sub),
+                        None if items[i].0 == "Picture" => {
+                            self.settings.playback.enhanced = !self.settings.playback.enhanced;
+                            player.set_enhanced(self.settings.playback.enhanced);
+                        }
+                        None => self.settings.show_stats = !self.settings.show_stats,
+                    },
+                    PMenu::Quality => {
+                        new_quality = Some(if i == 0 { None } else { player.info.as_ref().and_then(|inf| inf.qualities().get(i - 1).copied()) });
+                        self.player_menu = None;
+                    }
+                    PMenu::Speed => {
+                        self.settings.playback.speed = crate::player::SPEEDS[i];
+                        player.set_speed(self.settings.playback.speed);
+                        self.player_menu = None;
+                    }
+                    PMenu::Delay => {
+                        self.settings.playback.live_delay = LiveDelay::CHOICES[i];
+                        reload_live = true;
+                        self.player_menu = None;
+                    }
+                }
+            } else if ui.input(|i| i.pointer.any_click()) {
+                // Click outside closes the menu.
+                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                    if !panel.contains(pos) && !gear.contains(pos) {
+                        self.player_menu = None;
+                    }
+                }
+            }
+        }
         if toggle_fs {
             let on = !self.fullscreen;
             set_fs(&mut self.fullscreen, ui.ctx(), on);
@@ -898,16 +1175,16 @@ impl WatchwellApp {
         }
     }
 
-    fn settings_window(&mut self, ctx: &egui::Context) {
-        let mut open = self.show_settings;
-        egui::Window::new("Settings")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(380.0)
-            .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 64.0))
-            .show(ctx, |ui| {
-                ui.heading("Appearance");
+    pub(crate) fn settings_page(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let w = ui.available_width().min(780.0);
+        ui.set_max_width(w);
+        ui.label(RichText::new("Settings").font(theme::semibold(26.0)).color(pal.text));
+        ui.add_space(16.0);
+        egui::Frame::new().fill(pal.surface).corner_radius(CornerRadius::same(16)).inner_margin(egui::Margin::same(24)).show(ui, |ui| {
+            ui.set_width(w - 48.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+                settings_heading(ui, "Appearance", pal);
                 ui.horizontal(|ui| {
                     for (m, l) in [(ThemeMode::System, "System"), (ThemeMode::Dark, "Dark"), (ThemeMode::Light, "Light")] {
                         ui.selectable_value(&mut self.settings.theme, m, l);
@@ -928,8 +1205,8 @@ impl WatchwellApp {
                     }
                     egui::color_picker::color_edit_button_srgb(ui, &mut self.settings.accent).on_hover_text("Custom color");
                 });
-                ui.separator();
-                ui.heading("Playback");
+                section_gap(ui);
+                settings_heading(ui, "Playback", pal);
                 let pb = &mut self.settings.playback;
                 egui::Grid::new("pbgrid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                     ui.label("Default max quality");
@@ -965,6 +1242,32 @@ impl WatchwellApp {
                         }
                     });
                     ui.end_row();
+                    ui.label("Default speed");
+                    egui::ComboBox::from_id_salt("speed").selected_text(fmt_speed(pb.speed)).show_ui(ui, |ui| {
+                        for sp in crate::player::SPEEDS {
+                            ui.selectable_value(&mut pb.speed, sp, fmt_speed(sp));
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Picture").on_hover_text("Enhanced uses sharper scaling and debanding. Standard is lighter on older GPUs.");
+                    ui.horizontal(|ui| {
+                        let before = pb.enhanced;
+                        ui.selectable_value(&mut pb.enhanced, true, "Enhanced");
+                        ui.selectable_value(&mut pb.enhanced, false, "Standard");
+                        if pb.enhanced != before {
+                            if let Ok(p) = &self.player {
+                                p.set_enhanced(pb.enhanced);
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Buffer ahead").on_hover_text("How far ahead to download. More is smoother on shaky connections; less uses less memory.");
+                    if ui.add(egui::Slider::new(&mut pb.readahead_s, 10..=120).suffix(" s")).changed() {
+                        if let Ok(p) = &self.player {
+                            p.set_readahead(pb.readahead_s);
+                        }
+                    }
+                    ui.end_row();
                     ui.label("Hardware decoding");
                     let before = pb.hwdec.clone();
                     egui::ComboBox::from_id_salt("hwdec").selected_text(hwdec_label(&pb.hwdec)).show_ui(ui, |ui| {
@@ -979,11 +1282,10 @@ impl WatchwellApp {
                     }
                     ui.end_row();
                 });
-                ui.separator();
-                let pal = theme::palette(theme::is_dark(ui.ctx()), self.settings.accent);
-                self.account_settings(ui, &pal);
-                ui.separator();
-                ui.heading("About");
+                section_gap(ui);
+                self.account_settings(ui, pal);
+                section_gap(ui);
+                settings_heading(ui, "About", pal);
                 ui.label(format!("Watchwell {}", env!("CARGO_PKG_VERSION")));
                 ui.horizontal(|ui| {
                     if self.upd.checking {
@@ -1008,9 +1310,41 @@ impl WatchwellApp {
                 if ui.button("Open data folder").clicked() {
                     crate::net::open_browser(&dir.display().to_string());
                 }
-            });
-        self.show_settings = open;
+                section_gap(ui);
+                settings_heading(ui, "Keyboard shortcuts", pal);
+                egui::Grid::new("keys").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                    for (k, d) in [
+                        ("K / Space", "Play / pause"),
+                        ("J / L", "Back / forward 10 s"),
+                        ("← / →", "Back / forward 5 s"),
+                        ("0–9", "Jump to 0–90%"),
+                        ("< / >", "Slower / faster"),
+                        ("↑ / ↓", "Volume"),
+                        ("M", "Mute"),
+                        ("F", "Fullscreen"),
+                        ("T", "Theater mode"),
+                        ("I", "Stats for nerds"),
+                        ("Ctrl+L", "Search"),
+                    ] {
+                        ui.label(RichText::new(k).font(theme::semibold(13.0)).color(pal.text));
+                        ui.label(RichText::new(d).color(pal.muted));
+                        ui.end_row();
+                    }
+                });
+        });
     }
+}
+
+fn settings_heading(ui: &mut egui::Ui, t: &str, pal: &Palette) {
+    ui.label(RichText::new(t).font(theme::semibold(17.0)).color(pal.text));
+    ui.add_space(4.0);
+}
+
+fn section_gap(ui: &mut egui::Ui) {
+    ui.add_space(14.0);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(r, CornerRadius::ZERO, ui.visuals().widgets.noninteractive.bg_stroke.color);
+    ui.add_space(14.0);
 }
 
 impl eframe::App for WatchwellApp {
@@ -1024,6 +1358,7 @@ impl eframe::App for WatchwellApp {
             p.update(&self.settings.playback);
         }
         self.handle_keys(&ctx);
+        crate::pages::evict_images(&ctx);
         self.run_selftest(&ctx);
         self.update_events();
         if let Ok(p) = &self.player {
@@ -1065,9 +1400,6 @@ impl eframe::App for WatchwellApp {
             self.mini_player(ui, &pal);
             self.library_page(ui);
         }
-        if self.show_settings {
-            self.settings_window(&ctx);
-        }
         self.update_window(&ctx);
     }
 
@@ -1098,6 +1430,14 @@ fn hwdec_label(h: &str) -> &'static str {
         "nvdec" => "NVDEC (NVIDIA)",
         "no" => "Off (software)",
         _ => "Custom",
+    }
+}
+
+fn fmt_speed(s: f64) -> String {
+    if (s - 1.0).abs() < 0.01 {
+        "Normal".into()
+    } else {
+        format!("{}x", s.to_string().trim_end_matches('0').trim_end_matches('.'))
     }
 }
 

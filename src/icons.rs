@@ -21,6 +21,8 @@ pub enum Icon {
     Download,
     Home,
     User,
+    Theater,
+    Check,
 }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
@@ -99,6 +101,12 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
             p.rect_stroke(Rect::from_min_max(at(3.0, 6.0), at(21.0, 19.0)), CornerRadius::same((3.0 * u) as u8), st, egui::StrokeKind::Middle);
             p.line_segment([at(6.0, 3.0), at(18.0, 3.0)], st);
             p.add(Shape::convex_polygon(vec![at(10.0, 9.5), at(15.0, 12.5), at(10.0, 15.5)], c, Stroke::NONE));
+        }
+        Icon::Theater => {
+            p.rect_stroke(Rect::from_min_max(at(2.5, 6.0), at(21.5, 18.0)), CornerRadius::same((2.0 * u) as u8), st, egui::StrokeKind::Middle);
+        }
+        Icon::Check => {
+            p.add(Shape::line(vec![at(4.0, 12.5), at(9.5, 18.0), at(20.0, 6.0)], Stroke::new(2.6 * u, c)));
         }
         Icon::User => {
             p.circle_stroke(at(12.0, 8.0), 4.0 * u, st);

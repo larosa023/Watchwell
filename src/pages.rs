@@ -71,7 +71,40 @@ fn card_meta(c: &VideoCard) -> String {
 }
 
 /// Paint a thumbnail filling `r` (4:3 "hqdefault" images are cropped to 16:9).
+/// Remembers when each image was last drawn so off-screen ones can be dropped from memory.
+fn seen() -> &'static std::sync::Mutex<(std::collections::HashMap<String, std::time::Instant>, Option<std::time::Instant>)> {
+    static S: std::sync::OnceLock<std::sync::Mutex<(std::collections::HashMap<String, std::time::Instant>, Option<std::time::Instant>)>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+pub fn mark_seen(url: &str) {
+    if let Ok(mut g) = seen().lock() {
+        if let Some(t) = g.0.get_mut(url) {
+            *t = std::time::Instant::now();
+        } else {
+            g.0.insert(url.to_string(), std::time::Instant::now());
+        }
+    }
+}
+
+/// Free textures and decoded images that haven't been on screen for a while (keeps RAM low
+/// after long browsing sessions). Cheap; call once per frame.
+pub fn evict_images(ctx: &egui::Context) {
+    let Ok(mut g) = seen().lock() else { return };
+    let now = std::time::Instant::now();
+    if g.1.map(|t| now.duration_since(t).as_secs() < 20).unwrap_or(false) {
+        return;
+    }
+    g.1 = Some(now);
+    let stale: Vec<String> = g.0.iter().filter(|(_, t)| now.duration_since(**t).as_secs() > 90).map(|(u, _)| u.clone()).collect();
+    for u in stale {
+        ctx.forget_image(&u);
+        g.0.remove(&u);
+    }
+}
+
 pub fn paint_thumb(ui: &mut egui::Ui, url: &str, r: Rect, radius: u8) {
+    mark_seen(url);
     let mut img = egui::Image::new(url.to_string()).corner_radius(CornerRadius::same(radius)).fit_to_exact_size(r.size()).maintain_aspect_ratio(false);
     if url.contains("hqdefault") {
         img = img.uv(Rect::from_min_max(pos2(0.0, 0.125), pos2(1.0, 0.875)));
@@ -96,6 +129,7 @@ pub fn avatar(ui: &mut egui::Ui, r: Rect, name: &str, url: Option<&str>) {
     let rad = r.width() / 2.0;
     ui.painter().circle_filled(r.center(), rad, theme::name_color(name));
     if let Some(u) = url {
+        mark_seen(u);
         let img = egui::Image::new(u.to_string()).corner_radius(CornerRadius::same(rad as u8)).fit_to_exact_size(r.size());
         if let Ok(egui::load::TexturePoll::Ready { .. }) = img.load_for_size(ui.ctx(), r.size()) {
             img.paint_at(ui, r);
@@ -360,11 +394,12 @@ impl WatchwellApp {
                 if playing {
                     items.insert(0, (Page::Watch, "Now playing", Icon::Volume));
                 }
-                let you: [(Page, &str, Icon); 4] = [
+                let you: [(Page, &str, Icon); 5] = [
                     (Page::History, "History", Icon::Stats),
                     (Page::WatchLater, "Watch later", Icon::Download),
                     (Page::Playlists, "Playlists", Icon::List),
                     (Page::Liked, "Liked videos", Icon::Heart),
+                    (Page::Settings, "Settings", Icon::Settings),
                 ];
                 let is = |a: &Page, b: &Page| std::mem::discriminant(a) == std::mem::discriminant(b) || (matches!(a, Page::Playlist(..)) && matches!(b, Page::Playlists));
                 if compact {
@@ -429,7 +464,7 @@ impl WatchwellApp {
                                 if pill_button(ui, "Sign in", pal.surface2, pal.text).clicked() {
                                     self.account.sign_in(&self.settings.google);
                                     if self.account.sign_in_error.is_some() {
-                                        self.show_settings = true;
+                                        self.page = Page::Settings;
                                     }
                                 }
                             });
@@ -451,7 +486,7 @@ impl WatchwellApp {
             } else if pill_button(ui, "Sign in with Google", pal.accent, pal.chrome).clicked() {
                 self.account.sign_in(&self.settings.google);
                 if self.account.sign_in_error.is_some() {
-                    self.show_settings = true;
+                    self.page = Page::Settings;
                 }
             }
             if let Some(e) = &self.account.sign_in_error {
@@ -468,6 +503,7 @@ impl WatchwellApp {
             .data
             .as_ref()
             .and_then(|sh| sh.iter().flat_map(|s| s.videos.iter()).find(|v| v.live).cloned())?;
+        crate::fastpath::prefetch(&featured.id);
         let resume: Vec<RecentItem> = self.settings.recent.iter().filter(|r| !r.live && r.dur > 60.0 && r.pos > 20.0 && r.pos < r.dur - 30.0).take(3).cloned().collect();
         let avail = ui.available_width();
         let side_w = if resume.is_empty() || avail < 900.0 { 0.0 } else { (avail * 0.36).min(420.0) };
@@ -802,6 +838,9 @@ impl WatchwellApp {
                     }
                 }
             }
+            Page::Settings => {
+                self.settings_page(ui, pal);
+            }
             Page::Liked => {
                 page_title(ui, "Liked videos", Some("Your 50 most recent likes"), pal);
                 if !self.account.signed_in() {
@@ -948,7 +987,7 @@ impl WatchwellApp {
             if pill_button(&mut foot_ui, "Sign in", pal.surface2, pal.text).clicked() {
                 self.account.sign_in(&self.settings.google);
                 if self.account.sign_in_error.is_some() {
-                    self.show_settings = true;
+                    self.page = Page::Settings;
                 }
             }
         } else {

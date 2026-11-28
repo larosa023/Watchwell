@@ -2,21 +2,23 @@
 
 A fast, lightweight, native Windows YouTube player written in Rust.
 
-* **Native UI:** egui on OpenGL. No WebView2, Electron, or embedded browser.
-* **Native playback:** libmpv (FFmpeg) with hardware decoding (`auto-safe`: NVDEC/D3D11VA/DXVA2), rendered into the app's own GL surface. Videos and livestreams always play inside the app. The browser is used only for Google sign-in.
-* **Built for livestream reliability:** YouTube HLS live variants, a 400 MB demuxer cache, configurable **play-behind-live** (edge, 10, 15, 30, or 60 s, mapped to HLS segments from the stream's target duration), segment retries, automatic re-resolve/reconnect when a live URL drops or expires, and a configurable "resume after stall" buffer.
-* **Playback health** (press **I** or the bars icon): buffer seconds with a health bar, decoder (hardware or software) and codec, resolution/fps, dropped frames (output and decoder), stalls, download rate, startup time (resolve vs. first frame), and memory.
-* **Session reports:** each session appends a line to `sessions.jsonl` in the data folder (Settings → About → Open data folder). It records startup, stalls, buffer min/avg, drops, and memory, so you can compare runs at the same quality.
-* **Library:** subscriptions feed, search (works signed out), your playlists, liked videos, and live chat (read and send).
+* **Native UI:** egui on OpenGL. No WebView2, Electron, or embedded browser. It looks and works like YouTube: Home, Live, Subscriptions, search with suggestions, channels, a watch page with Up next, comments, and live chat.
+* **Native playback:** libmpv (FFmpeg) with hardware decoding (`auto-safe`: NVDEC/D3D11VA/DXVA2), rendered into the app's own GL surface. The browser is used only for Google sign-in.
+* **Fast starts:** streams are resolved straight from YouTube's player API, racing yt-dlp in parallel; whichever is ready first plays. Videos you hover, the featured live stream, and the first Up next items are resolved ahead of time. Connections to YouTube are kept warm.
+* **Built for livestream reliability:** HLS live variants with parallel, persistent segment downloads; segment retries; **play-behind-live** (edge, 10, 15, 30, or 60 s); automatic reconnect when a live URL drops or expires; and a configurable "resume after stall" buffer.
+* **Player:** a YouTube-style settings menu (quality, playback speed 0.25×–2× with natural pitch, live delay, Enhanced/Standard picture, stats), theater mode, and a seek bar with buffered range and hover time.
+* **Lightweight:** about 192 MB maximum forward cache (configurable "Buffer ahead"), and thumbnails that leave the screen are freed after 90 s.
+* **Playback health** (press **I**): buffer, decoder and codec, resolution/fps, dropped frames, stalls, download rate, startup time, and memory. Each session appends a line to `sessions.jsonl` in the data folder.
+* **Library:** subscriptions and feed, your playlists, liked videos, history, Watch later (saved in the app), subscribe/like, and live chat (read without signing in; send when signed in).
 * **Themes:** System/Dark/Light, 8 accent presets plus a custom color.
-* **Updater:** checks GitHub Releases. It installs only zips whose Ed25519 signature over `watchwell <version> <sha256>` verifies against the key built into the app. It also keeps yt-dlp current.
+* **Updater:** checks GitHub Releases and installs only an exe whose Ed25519 signature over `watchwell <version> <sha256>` verifies against the key built into the app. It also keeps yt-dlp current.
 
 ## Install
 
 Download `Watchwell.exe` from the latest release and run it. It is a single file; on first launch it unpacks its playback engine (libmpv, yt-dlp, deno) to `%LOCALAPPDATA%\Watchwell\runtime`.
 `runtime\` holds `libmpv-2.dll`, `yt-dlp.exe`, and `deno.exe`. yt-dlp needs deno for YouTube's player challenges.
 
-Keys: **Space/K** play/pause · **F** fullscreen · **Esc** leave fullscreen · **←/→** seek 5 s · **↑/↓** volume · **M** mute · **I** playback health · **Ctrl+L** link/search box.
+Keys: **Space/K** play/pause · **J/L** back/forward 10 s · **←/→** 5 s · **0–9** jump to 0–90% · **< / >** slower/faster · **↑/↓** volume · **M** mute · **F** fullscreen · **T** theater · **I** playback health · **Ctrl+L** search.
 
 ## Measuring a stream (startup, memory, buffering)
 
@@ -42,16 +44,20 @@ The refresh token is stored encrypted with Windows DPAPI (current user only). CI
 
 | Feature | Status | How |
 |---|---|---|
-| Regular videos, livestreams, premieres once live | ✅ | yt-dlp resolves streams; mpv plays them natively |
+| Regular videos, livestreams, premieres once live | ✅ | YouTube player API (fast path) or yt-dlp; mpv plays them natively |
+| Playback speed | ✅ (videos) | 0.25×–2×; livestreams always play at 1× |
 | Quality selector (up to 4K/HDR where offered) | ✅ | VOD: separate video and audio; live: HLS variants (usually up to 1080p60) |
 | Subscriptions | ✅ | Data API `subscriptions.list` (1 unit/page) |
 | Subscription feed | ✅ | Public channel RSS (no quota), 15 latest uploads per channel; no live/upcoming flags |
 | Your playlists and their videos | ✅ | Data API |
 | Liked videos | ✅ (latest 50) | Data API `videos.list?myRating=like` |
-| Search | ✅ | yt-dlp search (no API key or quota) |
-| Live chat: read and send | ✅ signed in | Data API: 5 units per read poll; sending costs more. The default 10,000 units/day allows about 2–4 h of chat per day at Watchwell's 6 s minimum poll. The panel shows usage. |
-| **Watch Later, History** | ❌ | YouTube removed these from the API in 2016 (they return empty lists) |
-| Home recommendations, Shorts feed, comments | ❌ / not yet | No API for recommendations; comments not built yet |
+| Home, Live, Music, Sports, News | ✅ | YouTube's web browse feeds (signed-out recommendations) |
+| Search and suggestions | ✅ | YouTube's web search and suggest endpoints (no API key or quota); yt-dlp as fallback |
+| Live chat: read | ✅ | YouTube's web chat feed (no sign-in, no quota) |
+| Live chat: send | ✅ signed in | Data API (about 50 units per message) |
+| Your YouTube Watch Later and History | ⚠️ | YouTube removed these from the API in 2016; Watchwell keeps its own History and Watch later |
+| Personalized recommendations, Shorts | ❌ | No API; Home shows YouTube's general recommendations |
+| Comments | ✅ read | YouTube's web comments feed |
 | Members-only, age-restricted, "confirm you're not a bot" | ⚠️ | Needs your browser's YouTube cookies (Settings → Playback → Browser cookies). Firefox works best; Chrome/Edge cookie encryption can block reading cookies while the browser is open. |
 | YouTube Premium-only high-bitrate formats | ❌ | Not exposed to third-party players |
 | Live chat replay on past streams | ❌ | Not in the official API |

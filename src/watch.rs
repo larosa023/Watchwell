@@ -42,18 +42,27 @@ impl WatchwellApp {
             ui.painter().rect_filled(full, CornerRadius::ZERO, pal.chrome);
             theme::content_sheet(ui, full, &pal);
             let area = Rect::from_min_max(full.min + vec2(24.0, 20.0), full.max - vec2(24.0, 0.0));
+            let theater = self.settings.theater;
             let side_w = if area.width() > 1080.0 { 392.0 } else { 0.0 };
             let gap = if side_w > 0.0 { 24.0 } else { 0.0 };
             let main_w = area.width() - side_w - gap;
-            let vid_h = (main_w * 9.0 / 16.0).min((area.height() - 20.0) * 0.72).max(200.0);
-            let video_rect = Rect::from_min_size(area.min, vec2(main_w, vid_h));
+            let (video_rect, area) = if theater {
+                // Theater: video spans the full width; info + side column sit below it.
+                let vr = Rect::from_min_max(full.min, pos2(full.right(), full.top() + (full.width() * 9.0 / 16.0).min(full.height() * 0.74)));
+                (vr, Rect::from_min_max(pos2(area.left(), vr.bottom() - 20.0 + 20.0), area.max))
+            } else {
+                let vid_h = (main_w * 9.0 / 16.0).min((area.height() - 20.0) * 0.72).max(200.0);
+                (Rect::from_min_size(area.min, vec2(main_w, vid_h)), area)
+            };
 
             let mut vui = ui.new_child(UiBuilder::new().max_rect(video_rect));
             vui.set_clip_rect(video_rect);
             self.video_area(&mut vui);
-            theme::round_corners(ui.painter(), video_rect, 12.0, pal.bg);
-
-            let info_rect = Rect::from_min_max(pos2(area.left(), video_rect.bottom() + 14.0), pos2(area.left() + main_w, area.bottom()));
+            if !theater {
+                theme::round_corners(ui.painter(), video_rect, 12.0, pal.bg);
+            }
+            let info_top = if theater { area.top() + 14.0 } else { video_rect.bottom() + 14.0 };
+            let info_rect = Rect::from_min_max(pos2(area.left(), info_top), pos2(area.left() + main_w, area.bottom()));
             let mut click = None;
             let mut iui = ui.new_child(UiBuilder::new().max_rect(info_rect).layout(Layout::top_down(Align::Min)));
             iui.set_clip_rect(info_rect);
@@ -72,7 +81,7 @@ impl WatchwellApp {
             });
 
             if side_w > 0.0 {
-                let side = Rect::from_min_max(pos2(video_rect.right() + gap, area.top()), area.max);
+                let side = Rect::from_min_max(pos2(area.left() + main_w + gap, if theater { area.top() + 14.0 } else { area.top() }), area.max);
                 let mut list_rect = side;
                 if live && self.settings.show_chat {
                     let chat_h = (side.height() * 0.56).clamp(300.0, 480.0);
@@ -121,6 +130,10 @@ impl WatchwellApp {
             ui.label(RichText::new(format!("Couldn't load suggestions: {e}")).color(pal.muted).small());
         }
         let related = w.data.as_ref().map(|d| d.related.clone()).unwrap_or_default();
+        // Resolve the likely next videos ahead of time so clicking one starts instantly.
+        for c in related.iter().take(2) {
+            crate::fastpath::prefetch(&c.id);
+        }
         video_list(ui, &related, pal, 168.0)
     }
 

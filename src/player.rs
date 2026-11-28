@@ -51,7 +51,28 @@ pub struct PlaybackPrefs {
     /// Browser to borrow YouTube cookies from (only if YouTube asks to "confirm you're not a bot").
     #[serde(default)]
     pub cookies_browser: Option<String>,
+    /// Playback speed for regular videos (live always plays at 1x).
+    #[serde(default = "one")]
+    pub speed: f64,
+    /// Sharper scaling + debanding (GPU work; free on any recent graphics card).
+    #[serde(default = "yes")]
+    pub enhanced: bool,
+    /// Seconds to download ahead for regular videos.
+    #[serde(default = "readahead_default")]
+    pub readahead_s: u32,
 }
+
+fn one() -> f64 {
+    1.0
+}
+fn yes() -> bool {
+    true
+}
+fn readahead_default() -> u32 {
+    45
+}
+
+pub const SPEEDS: [f64; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 
 impl Default for PlaybackPrefs {
     fn default() -> Self {
@@ -63,6 +84,9 @@ impl Default for PlaybackPrefs {
             muted: false,
             resume_buffer_s: 3.0,
             cookies_browser: None,
+            speed: 1.0,
+            enhanced: true,
+            readahead_s: 45,
         }
     }
 }
@@ -234,6 +258,8 @@ enum Resolver {
     YtDlp,
 }
 
+static SOFTWARE_GL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub struct Player {
     mpv: Arc<Mpv>,
     pub video: Arc<Mutex<GlVideo>>,
@@ -299,9 +325,12 @@ impl Player {
             ("keep-open", "yes"),
             ("cache", "yes"),
             ("cache-pause-initial", "no"),
-            ("demuxer-max-bytes", "400MiB"),
-            ("demuxer-max-back-bytes", "100MiB"),
-            ("demuxer-readahead-secs", "60"),
+            // Enough for minutes of 1080p ahead without ballooning memory.
+            ("demuxer-max-bytes", "192MiB"),
+            ("demuxer-max-back-bytes", "48MiB"),
+            ("demuxer-readahead-secs", "45"),
+            // Keep audio pitch natural when playing faster/slower.
+            ("audio-pitch-correction", "yes"),
             ("network-timeout", "20"),
             ("audio-client-name", "Watchwell"),
             ("hr-seek", "yes"),
@@ -312,6 +341,7 @@ impl Player {
             }
         }
         mpv.set_option("hwdec", &prefs.hwdec).ok();
+        mpv.set_option("demuxer-readahead-secs", &prefs.readahead_s.to_string()).ok();
         // mpv's own yt-dlp integration is kept as a fallback path (used via ytdl:// only).
         mpv.set_option("ytdl", "yes").ok();
         let mut sopts = vec!["ytdl_hook-exclude=googlevideo|127%.0%.0%.1".to_string()];
@@ -341,6 +371,7 @@ impl Player {
             if ["llvmpipe", "softpipe", "gdi generic", "basic render", "swiftshader"].iter().any(|k| r.contains(k)) {
                 log::warn!("software OpenGL detected; using 8-bit intermediate buffers");
                 mpv.set_option("fbo-format", "rgba8").ok();
+                SOFTWARE_GL.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
         mpv.initialize()?;
@@ -519,7 +550,8 @@ impl Player {
                 LiveDelay::Edge => 1,
                 d => ((d.secs() / seg).ceil() as i64).max(2),
             };
-            m.set_prop("demuxer-lavf-o", &format!("live_start_index=-{n},seg_max_retry=5,m3u8_hold_counters=30")).ok();
+            // http_multiple: fetch the next segment while the current one downloads.
+            m.set_prop("demuxer-lavf-o", &format!("live_start_index=-{n},seg_max_retry=5,m3u8_hold_counters=30,http_multiple=1,http_persistent=1")).ok();
             // HLS segments are self-describing; don't spend seconds probing them.
             m.set_prop("demuxer-lavf-analyzeduration", "0.5").ok();
             m.set_prop("demuxer-lavf-probesize", "500000").ok();
@@ -536,6 +568,7 @@ impl Player {
         m.set_prop("start", &start.map(|s| format!("{s}")).unwrap_or_else(|| "none".into())).ok();
         m.set_prop("force-media-title", &info.title).ok();
         m.set_flag("pause", false).ok();
+        m.set_double("speed", if live { 1.0 } else { prefs.speed }).ok();
         if let Err(e) = m.command(&["loadfile", &sel.video.url, "replace"]) {
             self.status = Status::Error(e.to_string());
             return;
@@ -661,6 +694,48 @@ impl Player {
     pub fn set_hwdec(&self, h: &str) {
         self.mpv.set_prop("hwdec", h).ok();
     }
+    pub fn set_speed(&self, speed: f64) {
+        self.mpv.set_double("speed", speed).ok();
+    }
+
+    pub fn set_readahead(&self, secs: u32) {
+        self.mpv.set_prop("demuxer-readahead-secs", &secs.to_string()).ok();
+    }
+
+    /// Standard (mpv defaults) vs Enhanced (high-quality scalers + debanding).
+    pub fn set_enhanced(&self, on: bool) {
+        // Multi-pass scaling through 8-bit buffers garbles on software GL; keep it simple there.
+        let on = on && !SOFTWARE_GL.load(std::sync::atomic::Ordering::Relaxed);
+        let opts: &[(&str, &str)] = if on {
+            &[
+                // Sharp but cheap (separable) scalers; polar EWA is too heavy for iGPUs.
+                ("scale", "spline36"),
+                ("cscale", "spline36"),
+                ("dscale", "mitchell"),
+                ("deband", "yes"),
+                ("correct-downscaling", "yes"),
+                // Linear-light scaling needs float FBOs; skip it so it's safe on every GPU.
+                ("linear-downscaling", "no"),
+                ("sigmoid-upscaling", "no"),
+            ]
+        } else {
+            &[
+                ("scale", "lanczos"),
+                ("cscale", "lanczos"),
+                ("dscale", "hermite"),
+                ("deband", "no"),
+                ("correct-downscaling", "yes"),
+                ("linear-downscaling", "no"),
+                ("sigmoid-upscaling", "no"),
+            ]
+        };
+        for (k, v) in opts {
+            if let Err(e) = self.mpv.set_prop(k, v) {
+                log::debug!("{e}");
+            }
+        }
+    }
+
     pub fn set_resume_buffer(&self, s: f64) {
         self.mpv.set_prop("cache-pause-wait", &format!("{s}")).ok();
     }

@@ -78,6 +78,7 @@ fn probe() {
     for (n, id) in innertube::DESTINATIONS {
         out(&format!("destination {n}"), shelves(innertube::browse_shelves(id)));
     }
+    out("suggest", serde_json::json!(browse::fetch_suggestions("lofi")));
     match innertube::search("lofi hip hop") {
         Ok(v) => out("search", serde_json::json!({"count": v.len(), "first3": v.iter().take(3).map(|c| format!("{} | {} | {:?} | live={}", c.title, c.channel, c.meta, c.live)).collect::<Vec<_>>()})),
         Err(e) => out("search", serde_json::json!({"error": e.to_string()})),
@@ -194,6 +195,7 @@ fn main() {
     }
     log::info!("Watchwell {} starting", env!("CARGO_PKG_VERSION"));
     runtime::ensure();
+    net::warm_up();
     let is_test = selftest.is_some();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()

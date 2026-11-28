@@ -10,6 +10,10 @@ pub fn agent() -> &'static ureq::Agent {
         ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(20)))
+            .timeout_connect(Some(Duration::from_secs(6)))
+            // Keep TLS connections to YouTube warm between requests.
+            .max_idle_age(Duration::from_secs(120))
+            .max_idle_connections_per_host(6)
             .user_agent(concat!("Watchwell/", env!("CARGO_PKG_VERSION")))
             .build()
             .into()
@@ -92,4 +96,19 @@ mod tests {
         assert_eq!(super::urldecode(&super::urlencode(s)), s);
         assert_eq!(super::urldecode("4%2F0Ab"), "4/0Ab");
     }
+}
+
+/// Pre-open connections and page in the extractor so the first video starts fast.
+pub fn warm_up() {
+    std::thread::spawn(|| {
+        for u in ["https://www.youtube.com/generate_204", "https://i.ytimg.com/generate_204"] {
+            let _ = agent().get(u).call();
+        }
+    });
+    std::thread::spawn(|| {
+        // Running yt-dlp once loads its files into the OS cache; later launches are much faster.
+        if let Some(tool) = crate::extract::tool("yt-dlp") {
+            let _ = crate::extract::hidden_command(&tool).arg("--version").output();
+        }
+    });
 }
