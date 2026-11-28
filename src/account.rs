@@ -19,6 +19,8 @@ pub enum JobResult {
     ChatId(String, Result<Option<String>, String>),
     ChatPage(String, Result<youtube::ChatPage, String>),
     ChatSent(Result<(), String>),
+    Subscribed(String, String, Result<(), String>),
+    Liked1(String, Result<(), String>),
 }
 
 #[derive(Default)]
@@ -69,6 +71,8 @@ pub struct Account {
     pub items: HashMap<String, Loadable<Vec<VideoCard>>>,
     pub liked: Loadable<Vec<VideoCard>>,
     pub chat: Chat,
+    pub liked_ids: std::collections::HashSet<String>,
+    pub action_error: Option<String>,
     tx: Sender<JobResult>,
     rx: Receiver<JobResult>,
     ctx: egui::Context,
@@ -92,6 +96,8 @@ impl Account {
             items: HashMap::new(),
             liked: Default::default(),
             chat: Chat::default(),
+            liked_ids: Default::default(),
+            action_error: None,
             tx,
             rx,
             ctx: ctx.clone(),
@@ -198,6 +204,33 @@ impl Account {
         });
     }
 
+    pub fn is_subscribed(&self, channel_id: &str) -> bool {
+        self.subs.data.as_ref().map(|s| s.iter().any(|c| c.id == channel_id)).unwrap_or(false)
+    }
+
+    pub fn subscribe(&mut self, channel_id: &str, name: &str) {
+        let (id, n) = (channel_id.to_string(), name.to_string());
+        // Optimistic: show "Subscribed" immediately.
+        if let Some(subs) = &mut self.subs.data {
+            subs.push(Channel { id: id.clone(), title: n.clone(), thumb: None });
+        }
+        self.with_session(move |s| {
+            let r = youtube::subscribe(&s, &id).map_err(|e| e.to_string());
+            JobResult::Subscribed(id, n, r)
+        });
+    }
+
+    pub fn like(&mut self, video_id: &str) {
+        if !self.liked_ids.insert(video_id.to_string()) {
+            return;
+        }
+        let id = video_id.to_string();
+        self.with_session(move |s| {
+            let r = youtube::like(&s, &id).map_err(|e| e.to_string());
+            JobResult::Liked1(id, r)
+        });
+    }
+
     pub fn send_chat(&mut self) {
         let text = self.chat.input.trim().to_string();
         let Some(id) = self.chat.chat_id.clone() else { return };
@@ -286,6 +319,20 @@ impl Account {
                             });
                             self.chat.next_poll = (!quota).then(|| Instant::now() + Duration::from_secs(20));
                         }
+                    }
+                }
+                JobResult::Subscribed(id, _n, r) => {
+                    if let Err(e) = r {
+                        if let Some(subs) = &mut self.subs.data {
+                            subs.retain(|c| c.id != id);
+                        }
+                        self.action_error = Some(format!("Couldn't subscribe: {e}"));
+                    }
+                }
+                JobResult::Liked1(id, r) => {
+                    if let Err(e) = r {
+                        self.liked_ids.remove(&id);
+                        self.action_error = Some(format!("Couldn't like: {e}"));
                     }
                 }
                 JobResult::ChatSent(r) => {

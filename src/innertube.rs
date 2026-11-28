@@ -229,6 +229,7 @@ pub struct WatchExtras {
     pub comments_token: Option<String>,
     pub comment_count: Option<String>,
     pub live_chat_token: Option<String>,
+    pub like_count: Option<u64>,
 }
 
 pub fn watch_next(video_id: &str) -> Result<WatchExtras> {
@@ -263,6 +264,14 @@ pub fn watch_next(video_id: &str) -> Result<WatchExtras> {
             }
         }
     }
+    // Like count only appears inside accessibility text ("…along with 26,432 other people").
+    let mut strs = vec![];
+    all_strings(twocol.pointer("/results/results/contents").unwrap_or(&Value::Null), &mut strs);
+    ex.like_count = strs.iter().find_map(|s| {
+        let i = s.find("along with ")?;
+        let num: String = s[i + 11..].chars().take_while(|c| c.is_ascii_digit() || *c == ',').filter(|c| *c != ',').collect();
+        num.parse::<u64>().ok().map(|n| n + 1)
+    });
     ex.live_chat_token = twocol
         .pointer("/conversationBar/liveChatRenderer/continuations")
         .and_then(|c| c.as_array())

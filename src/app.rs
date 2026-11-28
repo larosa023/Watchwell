@@ -19,6 +19,7 @@ pub enum Page {
     Search,
     Channel(String, String, String),
     History,
+    WatchLater,
     Playlists,
     Playlist(String, String),
     Liked,
@@ -35,6 +36,9 @@ pub struct Settings {
     pub playback: PlaybackPrefs,
     pub show_stats: bool,
     pub recent: Vec<RecentItem>,
+    /// Local "Watch later" list (YouTube's own isn't available to third-party apps).
+    #[serde(default)]
+    pub saved: Vec<RecentItem>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -47,6 +51,11 @@ pub struct RecentItem {
     pub title: String,
     pub channel: String,
     pub live: bool,
+    /// Last playback position and duration (seconds), for "Continue watching".
+    #[serde(default)]
+    pub pos: f64,
+    #[serde(default)]
+    pub dur: f64,
 }
 
 impl Default for Settings {
@@ -57,6 +66,7 @@ impl Default for Settings {
             playback: PlaybackPrefs::default(),
             show_stats: false,
             recent: vec![],
+            saved: vec![],
             google: Default::default(),
             show_chat: true,
             autoplay: true,
@@ -100,6 +110,7 @@ pub struct WatchwellApp {
     pub(crate) watching: Option<crate::youtube::VideoCard>,
     pub(crate) show_desc: bool,
     pub(crate) autoplayed_from: Option<String>,
+    pub(crate) home_chip: usize,
     last_pointer_move: Instant,
     last_pointer_pos: Option<egui::Pos2>,
     seek_drag: Option<f64>,
@@ -147,6 +158,7 @@ impl WatchwellApp {
             watching: None,
             show_desc: false,
             autoplayed_from: None,
+            home_chip: 0,
             settings,
             player,
             link: String::new(),
@@ -434,59 +446,121 @@ impl WatchwellApp {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let pal = theme::palette(theme::is_dark(ui.ctx()), self.settings.accent);
         egui::Panel::top("top")
-            .exact_size(56.0)
-            .frame(egui::Frame::new().fill(pal.surface).inner_margin(egui::Margin::symmetric(14, 10)))
+            .exact_size(52.0)
+            .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin { left: 16, right: 12, top: 0, bottom: 0 }))
             .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    // Wordmark
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::hover());
-                    ui.painter().rect_filled(r, CornerRadius::same(7), pal.accent);
-                    let c = r.center();
-                    ui.painter().add(egui::Shape::convex_polygon(
-                        vec![c + Vec2::new(-4.0, -6.5), c + Vec2::new(7.0, 0.0), c + Vec2::new(-4.0, 6.5)],
-                        pal.on_accent,
-                        Stroke::NONE,
-                    ));
-                    ui.label(RichText::new("Watchwell").size(17.0).strong());
-                    ui.add_space(16.0);
+                let bar = ui.max_rect();
+                // Wordmark (click = Home)
+                let logo = Rect::from_min_size(egui::pos2(bar.left(), bar.center().y - 12.0), Vec2::new(200.0, 24.0));
+                let lr = ui.interact(logo, egui::Id::unique("logo"), Sense::click());
+                let sq = Rect::from_min_size(logo.min, Vec2::splat(24.0));
+                ui.painter().rect_filled(sq, CornerRadius::same(6), pal.accent);
+                let c = sq.center();
+                ui.painter().add(egui::Shape::convex_polygon(
+                    vec![c + Vec2::new(-3.5, -5.5), c + Vec2::new(6.0, 0.0), c + Vec2::new(-3.5, 5.5)],
+                    pal.chrome,
+                    Stroke::NONE,
+                ));
+                ui.painter().text(
+                    egui::pos2(sq.right() + 10.0, c.y),
+                    Align2::LEFT_CENTER,
+                    "Watchwell",
+                    FontId::proportional(15.0),
+                    pal.text,
+                );
+                if lr.clicked() {
+                    self.page = Page::Home;
+                }
+                if lr.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
 
-                    let right_w = 150.0;
-                    let field_w = (ui.available_width() - right_w - 90.0).clamp(160.0, 720.0);
+                // Centered search pill
+                let w = (bar.width() - 520.0).clamp(240.0, 600.0);
+                let pill = Rect::from_center_size(egui::pos2(bar.center().x, bar.center().y), Vec2::new(w, 36.0));
+                let focused = ui.memory(|m| m.has_focus(egui::Id::unique("link-field")));
+                ui.painter().rect_filled(pill, CornerRadius::same(18), pal.surface);
+                ui.painter().rect_stroke(
+                    pill,
+                    CornerRadius::same(18),
+                    Stroke::new(1.0, if focused { pal.accent } else { pal.border.gamma_multiply(1.6) }),
+                    egui::StrokeKind::Inside,
+                );
+                icons::paint(ui.painter(), Rect::from_center_size(pill.left_center() + Vec2::new(20.0, 0.0), Vec2::splat(15.0)), Icon::Search, pal.muted);
+                let field = Rect::from_min_max(egui::pos2(pill.left() + 38.0, pill.center().y - 10.0), egui::pos2(pill.right() - 14.0, pill.center().y + 10.0));
+                let mut submit = false;
+                crate::theme::place(ui, UiBuilder::new().max_rect(field).layout(Layout::left_to_right(Align::Center)), |ui| {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.link)
                             .id(egui::Id::unique("link-field"))
-                            .hint_text("Search")
-                            .desired_width(field_w)
-                            .margin(egui::Margin::symmetric(10, 7)),
+                            .hint_text(RichText::new("Search").color(pal.muted))
+                            .frame(egui::Frame::NONE)
+                            .desired_width(field.width())
+                            .font(FontId::proportional(14.0)),
                     );
-                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    let play = icons::pill(ui, Icon::Search, "Search", pal.accent, pal.on_accent);
-                    if enter || play.clicked() {
-                        self.play_link();
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icons::button(ui, Icon::Settings, 18.0, pal.text).on_hover_text("Settings").clicked() {
-                            self.show_settings = !self.show_settings;
-                        }
-                        if let Some(rel) = &self.upd.available {
-                            let label = format!("Update {}", rel.version);
-                            if icons::pill(ui, Icon::Download, &label, pal.accent.gamma_multiply(0.25), pal.accent).clicked() {
-                                self.upd.show = true;
+                    submit = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                });
+                if submit {
+                    self.play_link();
+                }
+
+                // Right side: update badge, health, settings, account
+                let right = Rect::from_min_max(egui::pos2(pill.right() + 12.0, bar.top()), bar.max);
+                crate::theme::place(ui, UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let initial = self
+                        .account
+                        .me
+                        .data
+                        .as_ref()
+                        .and_then(|c| c.title.chars().next())
+                        .map(|c| c.to_uppercase().to_string());
+                    let (ar, aresp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                    match initial {
+                        Some(i) => {
+                            ui.painter().circle_filled(ar.center(), 16.0, theme::name_color(&i));
+                            if let Some(t) = self.account.me.data.as_ref().and_then(|c| c.thumb.clone()) {
+                                let img = egui::Image::new(t).corner_radius(CornerRadius::same(16)).fit_to_exact_size(Vec2::splat(32.0));
+                                let r = Rect::from_center_size(ar.center(), Vec2::splat(32.0));
+                                if let Ok(egui::load::TexturePoll::Ready { .. }) = img.load_for_size(ui.ctx(), r.size()) {
+                                    img.paint_at(ui, r);
+                                } else {
+                                    ui.painter().text(ar.center(), Align2::CENTER_CENTER, i, FontId::proportional(14.0), Color32::WHITE);
+                                }
                             }
                         }
-                        let c = if self.settings.show_stats { pal.accent } else { pal.text };
-                        if icons::button(ui, Icon::Stats, 18.0, c).on_hover_text("Playback health (I)").clicked() {
-                            self.settings.show_stats = !self.settings.show_stats;
+                        None => {
+                            ui.painter().circle_filled(ar.center(), 16.0, pal.surface2);
+                            icons::paint(ui.painter(), Rect::from_center_size(ar.center(), Vec2::splat(18.0)), Icon::User, pal.text);
                         }
-                    });
+                    }
+                    let tip = if self.account.signed_in() { "Account" } else { "Sign in" };
+                    if aresp.on_hover_text(tip).clicked() {
+                        if self.account.signed_in() {
+                            self.show_settings = true;
+                        } else {
+                            self.account.sign_in(&self.settings.google);
+                            if self.account.sign_in_error.is_some() {
+                                self.show_settings = true;
+                            }
+                        }
+                    }
+                    ui.add_space(6.0);
+                    if icons::button(ui, Icon::Settings, 17.0, pal.muted).on_hover_text("Settings").clicked() {
+                        self.show_settings = !self.show_settings;
+                    }
+                    let c = if self.settings.show_stats { pal.accent } else { pal.muted };
+                    if icons::button(ui, Icon::Stats, 17.0, c).on_hover_text("Playback health (I)").clicked() {
+                        self.settings.show_stats = !self.settings.show_stats;
+                    }
+                    if let Some(rel) = &self.upd.available {
+                        let label = format!("Update {}", rel.version);
+                        if icons::pill(ui, Icon::Download, &label, pal.accent.gamma_multiply(0.2), pal.accent).clicked() {
+                            self.upd.show = true;
+                        }
+                    }
                 });
             });
-        if let Some(e) = &self.link_error {
-            let e = e.clone();
-            egui::Panel::top("linkerr").frame(egui::Frame::new().fill(pal.surface).inner_margin(egui::Margin::symmetric(14, 4))).show(ui, |ui| {
-                ui.colored_label(pal.danger, e);
-            });
-        }
     }
 
     pub(crate) fn video_area(&mut self, ui: &mut egui::Ui) {
@@ -619,9 +693,19 @@ impl WatchwellApp {
                             title: info.title.clone(),
                             channel: info.author(),
                             live: info.live(),
+                            pos: 0.0,
+                            dur: info.duration.unwrap_or(0.0),
                         },
                     );
                     self.settings.recent.truncate(20);
+                }
+                if let Some(r) = self.settings.recent.first_mut() {
+                    if &r.url == url && !r.live && player.time_pos > 0.0 {
+                        r.pos = player.time_pos;
+                        if player.duration > 0.0 {
+                            r.dur = player.duration;
+                        }
+                    }
                 }
             }
         }
@@ -662,6 +746,10 @@ impl WatchwellApp {
         let live = player.is_live();
         let inner = bar.shrink2(Vec2::new(16.0, 10.0));
 
+        if live {
+            let line = Rect::from_min_size(inner.left_top() + Vec2::new(0.0, 10.0), Vec2::new(inner.width(), 3.0));
+            ui.painter().rect_filled(line, CornerRadius::same(2), pal.danger);
+        }
         // Seek bar (VOD) — shows played and buffered ranges.
         if !live && player.duration > 0.0 {
             let track = Rect::from_min_size(inner.left_top() + Vec2::new(0.0, 4.0), Vec2::new(inner.width(), 16.0));
@@ -959,7 +1047,8 @@ impl eframe::App for WatchwellApp {
             self.page = Page::Watch;
         } else {
             self.top_bar(ui);
-            self.nav_rail(ui, &pal);
+            let compact = self.page == Page::Watch;
+            self.nav_rail(ui, &pal, compact);
         }
         if self.page == Page::Watch {
             self.watch_page(ui);
@@ -1108,14 +1197,5 @@ fn fmt_time(t: f64) -> String {
         format!("{h}:{m:02}:{s:02}")
     } else {
         format!("{m}:{s:02}")
-    }
-}
-
-fn compact(n: u64) -> String {
-    match n {
-        0..=999 => n.to_string(),
-        1000..=999_999 => format!("{:.1}K", n as f64 / 1e3),
-        1_000_000..=999_999_999 => format!("{:.1}M", n as f64 / 1e6),
-        _ => format!("{:.1}B", n as f64 / 1e9),
     }
 }

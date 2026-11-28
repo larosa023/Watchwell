@@ -413,3 +413,24 @@ mod tests {
         assert_eq!(parse_iso_duration("PT45S"), Some(45.0));
     }
 }
+
+pub fn subscribe(sess: &Session, channel_id: &str) -> Result<()> {
+    let tok = sess.access_token()?;
+    let body = serde_json::json!({ "snippet": { "resourceId": { "kind": "youtube#channel", "channelId": channel_id } } });
+    let resp = net::agent()
+        .post(&format!("{API}/subscriptions?part=snippet"))
+        .header("Authorization", &format!("Bearer {tok}"))
+        .send_json(body)?;
+    net::text(resp)?;
+    Ok(())
+}
+
+pub fn like(sess: &Session, video_id: &str) -> Result<()> {
+    let tok = sess.access_token()?;
+    let resp = net::agent()
+        .post(&format!("{API}/videos/rate?id={}&rating=like", urlencode(video_id)))
+        .header("Authorization", &format!("Bearer {tok}"))
+        .send_empty()?;
+    net::text(resp)?;
+    Ok(())
+}

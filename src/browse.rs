@@ -102,6 +102,10 @@ impl Browse {
     /// Signed-out home: YouTube's own home feed if it returns anything, otherwise
     /// "Live now" plus top shelves from the Gaming/Music/Sports/News destinations.
     pub fn load_home(&mut self, force: bool) {
+        if demo() && self.home.data.is_none() {
+            self.home.data = Some(demo_shelves());
+            return;
+        }
         if self.home.loading || ((self.home.data.is_some() || self.home.error.is_some()) && !force) {
             return;
         }
@@ -171,6 +175,16 @@ impl Browse {
         if video_id.is_empty() || video_id.contains('/') {
             return;
         }
+        if demo() && !self.watch.contains_key(video_id) {
+            let mut ex = WatchExtras { related: demo_cards(12, 40), subscriber_text: Some("1.2M subscribers".into()), date_text: Some("Nov 25, 2026".into()), comment_count: Some("1.4K".into()), like_count: Some(24_300), ..Default::default() };
+            ex.related[1].live = true;
+            self.watch.insert(video_id.to_string(), Load { data: Some(ex), loading: false, error: None });
+            let items = (0..8)
+                .map(|i| Comment { author: format!("@viewer{i}"), avatar: None, text: "This is what a comment looks like when someone has a bit more to say about the video and it wraps onto a second line.".chars().take(40 + i * 12).collect(), published: format!("{} days ago", i + 1), likes: format!("{}", 120 * (8 - i)), replies: format!("{}", i) })
+                .collect();
+            self.comments.insert(video_id.to_string(), CommentsState { items, next: Some("x".into()), loading: false, error: None });
+            return;
+        }
         let e = self.watch.entry(video_id.to_string()).or_default();
         if e.loading || e.data.is_some() || e.error.is_some() {
             return;
@@ -225,6 +239,16 @@ impl Browse {
         let vid = video_id.unwrap_or("");
         if self.chat.video_id != vid {
             self.chat = LiveChat { video_id: vid.to_string(), ..Default::default() };
+            if demo() && !vid.is_empty() {
+                let lines = ["first time catching this live", "the audio is so clean today", "hello from New Jersey", "LET'S GO", "can you play the one from last week?", "this is the best stream on the platform honestly", "lol", "gg"];
+                for i in 0..24 {
+                    self.chat.items.push_back(innertube::ChatItem { id: i.to_string(), author: format!("@viewer_{}", i * 7), text: lines[i % 8].into(), amount: (i == 17).then(|| "$5.00".into()), owner: false, moderator: i % 9 == 4, member: i % 5 == 2 });
+                }
+                self.chat.unavailable = false;
+            }
+        }
+        if demo() {
+            return;
         }
         if vid.is_empty() || !active || self.chat.in_flight {
             return;
@@ -328,4 +352,37 @@ impl Browse {
             }
         }
     }
+}
+
+fn demo() -> bool {
+    std::env::var_os("WATCHWELL_DEMO").is_some()
+}
+
+fn demo_cards(n: usize, seed: usize) -> Vec<VideoCard> {
+    let titles = ["Building a tiny house from scratch: the complete timelapse", "Late night jazz radio", "I tried every pizza in New York", "Full match highlights", "The Fed explained in 12 minutes", "Speedrun world record attempt", "Unboxing the new handheld", "Morning news live"];
+    let chans = ["Field Notes", "Low Light Radio", "Slice Report", "Matchday", "Plain Money", "Frame Perfect", "Tech Desk", "Daybreak News"];
+    (0..n)
+        .map(|i| {
+            let k = (i + seed) % 8;
+            VideoCard {
+                id: format!("demo{:07}", i + seed),
+                title: titles[k].into(),
+                channel: chans[k].into(),
+                channel_id: Some(format!("UCdemo{k}")),
+                live: k == 1 || k == 7,
+                duration: if k == 1 || k == 7 { None } else { Some(180.0 + (i * 377 % 2400) as f64) },
+                meta: Some(if k == 1 || k == 7 { format!("{},{:03} watching", 1 + i, i * 37 % 1000) } else { format!("{}K views · {} days ago", 12 + i * 31 % 900, 1 + i % 9) }),
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+fn demo_shelves() -> Vec<Shelf> {
+    vec![
+        Shelf { title: "Live · Live Now".into(), videos: demo_cards(8, 1) },
+        Shelf { title: "Music · New This Week".into(), videos: demo_cards(8, 10) },
+        Shelf { title: "Sports · Highlights".into(), videos: demo_cards(8, 20) },
+        Shelf { title: "News · Top stories".into(), videos: demo_cards(8, 30) },
+    ]
 }

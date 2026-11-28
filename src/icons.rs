@@ -20,6 +20,7 @@ pub enum Icon {
     Subs,
     Download,
     Home,
+    User,
 }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
@@ -98,6 +99,16 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
             p.rect_stroke(Rect::from_min_max(at(3.0, 6.0), at(21.0, 19.0)), CornerRadius::same((3.0 * u) as u8), st, egui::StrokeKind::Middle);
             p.line_segment([at(6.0, 3.0), at(18.0, 3.0)], st);
             p.add(Shape::convex_polygon(vec![at(10.0, 9.5), at(15.0, 12.5), at(10.0, 15.5)], c, Stroke::NONE));
+        }
+        Icon::User => {
+            p.circle_stroke(at(12.0, 8.0), 4.0 * u, st);
+            let pts: Vec<Pos2> = (0..=12)
+                .map(|i| {
+                    let a = std::f32::consts::PI + std::f32::consts::PI * i as f32 / 12.0;
+                    at(12.0, 21.0) + vec2(a.cos(), a.sin()) * 7.5 * u
+                })
+                .collect();
+            p.add(Shape::line(pts, st));
         }
         Icon::Home => {
             p.add(Shape::convex_polygon(vec![at(12.0, 3.0), at(21.0, 11.0), at(3.0, 11.0)], c, Stroke::NONE));
