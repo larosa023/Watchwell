@@ -9,21 +9,46 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-const CLIENT_NAME: &str = "ANDROID_VR";
-const CLIENT_ID: &str = "28";
-const CLIENT_VERSION: &str = "1.65.10";
 pub const USER_AGENT: &str =
     "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+const IOS_UA: &str = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-fn headers() -> BTreeMap<String, String> {
-    BTreeMap::from([("User-Agent".to_string(), USER_AGENT.to_string())])
+/// A YouTube app identity to ask the player API as. Android VR gives direct (unciphered)
+/// URLs for regular videos; the iPhone app is the one that reliably gets livestream HLS.
+#[derive(Clone, Copy)]
+struct Client {
+    name: &'static str,
+    id: &'static str,
+    version: &'static str,
+    ua: &'static str,
+}
+
+const ANDROID_VR: Client = Client { name: "ANDROID_VR", id: "28", version: "1.65.10", ua: USER_AGENT };
+const IOS: Client = Client { name: "IOS", id: "5", version: "20.10.4", ua: IOS_UA };
+const WEB: Client = Client { name: "WEB", id: "1", version: "2.20251120.01.00", ua: WEB_UA };
+
+impl Client {
+    fn context(&self) -> Value {
+        match self.name {
+            "ANDROID_VR" => json!({ "clientName": self.name, "clientVersion": self.version, "deviceMake": "Oculus", "deviceModel": "Quest 3",
+                "androidSdkVersion": 32, "userAgent": self.ua, "osName": "Android", "osVersion": "12L", "hl": "en", "gl": "US" }),
+            "IOS" => json!({ "clientName": self.name, "clientVersion": self.version, "deviceMake": "Apple", "deviceModel": "iPhone16,2",
+                "userAgent": self.ua, "osName": "iPhone", "osVersion": "18.3.2.22D82", "hl": "en", "gl": "US" }),
+            _ => json!({ "clientName": self.name, "clientVersion": self.version, "hl": "en", "gl": "US" }),
+        }
+    }
+}
+
+fn headers_for(ua: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([("User-Agent".to_string(), ua.to_string())])
 }
 
 fn codecs_of(mime: &str) -> Vec<String> {
     mime.split("codecs=\"").nth(1).and_then(|c| c.split('"').next()).map(|c| c.split(',').map(|x| x.trim().to_string()).collect()).unwrap_or_default()
 }
 
-fn format_from(f: &Value) -> Option<Format> {
+fn format_from(f: &Value, ua: &str) -> Option<Format> {
     let url = f.get("url")?.as_str()?.to_string(); // ciphered formats have no url: skip
     let mime = f.get("mimeType").and_then(|m| m.as_str()).unwrap_or_default();
     let codecs = codecs_of(mime);
@@ -56,7 +81,7 @@ fn format_from(f: &Value) -> Option<Format> {
         fps: f.get("fps").and_then(|h| h.as_f64()),
         tbr: br,
         abr: if is_audio { br } else { None },
-        http_headers: headers(),
+        http_headers: headers_for(ua),
         format_note: note,
         dynamic_range: f.get("colorInfo").and_then(|c| c.get("transferCharacteristics")).and_then(|t| t.as_str()).map(|t| {
             if t.contains("SMPTEST2084") || t.contains("ARIB") { "HDR".to_string() } else { "SDR".to_string() }
@@ -90,6 +115,10 @@ fn attrs(line: &str) -> BTreeMap<String, String> {
 
 /// Turn an HLS master playlist into formats (one per variant, plus audio renditions).
 pub fn parse_master(base: &str, body: &str) -> Vec<Format> {
+    parse_master_ua(base, body, USER_AGENT)
+}
+
+fn parse_master_ua(base: &str, body: &str, ua: &str) -> Vec<Format> {
     let resolve = |u: &str| -> String {
         if u.starts_with("http") {
             u.to_string()
@@ -116,7 +145,7 @@ pub fn parse_master(base: &str, body: &str) -> Vec<Format> {
                         vcodec: Some("none".into()),
                         acodec: Some("mp4a".into()),
                         format_note: m.get("DEFAULT").filter(|d| *d == "YES").map(|_| "original (default)".to_string()),
-                        http_headers: headers(),
+                        http_headers: headers_for(ua),
                         ..Default::default()
                     });
                 }
@@ -140,7 +169,7 @@ pub fn parse_master(base: &str, body: &str) -> Vec<Format> {
                     height: h,
                     fps: a.get("FRAME-RATE").and_then(|f| f.parse().ok()),
                     tbr: a.get("BANDWIDTH").and_then(|b| b.parse::<f64>().ok()).map(|b| b / 1000.0),
-                    http_headers: headers(),
+                    http_headers: headers_for(ua),
                     ..Default::default()
                 });
             }
@@ -191,22 +220,18 @@ pub fn resolve(video_id: &str) -> Result<Fast> {
         std::thread::sleep(Duration::from_millis(20));
     }
     if let Some((t, info)) = cache().lock().unwrap().get(video_id) {
-        // Live manifests change; only reuse VOD results.
-        if t.elapsed() < Duration::from_secs(240) && !info.live() {
+        // Live manifests stay valid for hours, but keep live entries short-lived anyway.
+        let ttl = if info.live() { 90 } else { 240 };
+        if t.elapsed() < Duration::from_secs(ttl) {
             return Ok(Fast { info: info.clone(), took: t0.elapsed() });
         }
     }
     resolve_uncached(video_id)
 }
 
-fn resolve_uncached(video_id: &str) -> Result<Fast> {
-    let t0 = Instant::now();
+fn player(client: Client, video_id: &str) -> Result<Value> {
     let body = json!({
-        "context": { "client": {
-            "clientName": CLIENT_NAME, "clientVersion": CLIENT_VERSION,
-            "deviceMake": "Oculus", "deviceModel": "Quest 3", "androidSdkVersion": 32,
-            "userAgent": USER_AGENT, "osName": "Android", "osVersion": "12L", "hl": "en", "gl": "US"
-        }},
+        "context": { "client": client.context() },
         "videoId": video_id,
         "contentCheckOk": true,
         "racyCheckOk": true,
@@ -215,39 +240,46 @@ fn resolve_uncached(video_id: &str) -> Result<Fast> {
     let resp = net::agent()
         .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
         .header("Content-Type", "application/json")
-        .header("User-Agent", USER_AGENT)
-        .header("X-YouTube-Client-Name", CLIENT_ID)
-        .header("X-YouTube-Client-Version", CLIENT_VERSION)
+        .header("User-Agent", client.ua)
+        .header("X-YouTube-Client-Name", client.id)
+        .header("X-YouTube-Client-Version", client.version)
         .header("Origin", "https://www.youtube.com")
         .send_json(body)?;
     let v: Value = serde_json::from_str(&net::text(resp)?)?;
     let status = v.pointer("/playabilityStatus/status").and_then(|s| s.as_str()).unwrap_or("?");
     if status != "OK" {
         let reason = v.pointer("/playabilityStatus/reason").and_then(|s| s.as_str()).unwrap_or("");
-        bail!("player status {status}: {reason}");
+        bail!("{} player status {status}: {reason}", client.name);
     }
+    Ok(v)
+}
+
+fn build(client: Client, video_id: &str, v: &Value) -> Result<VideoInfo> {
     let vd = v.get("videoDetails").ok_or_else(|| anyhow!("no video details"))?;
     let s = |p: &str| vd.get(p).and_then(|x| x.as_str()).map(String::from);
     let live = vd.get("isLive").and_then(|x| x.as_bool()).unwrap_or(false);
-    let sd = v.get("streamingData").ok_or_else(|| anyhow!("no streaming data"))?;
+    let sd = v.get("streamingData").ok_or_else(|| anyhow!("{}: no streaming data", client.name))?;
     let mut formats: Vec<Format> = vec![];
     if live {
-        let master = sd.get("hlsManifestUrl").and_then(|u| u.as_str()).ok_or_else(|| anyhow!("live stream without HLS manifest"))?;
-        let body = net::text(net::agent().get(master).header("User-Agent", USER_AGENT).call()?)?;
-        formats = parse_master(master, &body);
+        let master = sd
+            .get("hlsManifestUrl")
+            .and_then(|u| u.as_str())
+            .ok_or_else(|| anyhow!("{}: live stream without HLS manifest", client.name))?;
+        let body = net::text(net::agent().get(master).header("User-Agent", client.ua).call()?)?;
+        formats = parse_master_ua(master, &body, client.ua);
     } else {
         for key in ["adaptiveFormats", "formats"] {
             for f in sd.get(key).and_then(|x| x.as_array()).cloned().unwrap_or_default() {
-                if let Some(fm) = format_from(&f) {
+                if let Some(fm) = format_from(&f, client.ua) {
                     formats.push(fm);
                 }
             }
         }
     }
     if !formats.iter().any(|f| f.has_video()) {
-        bail!("no direct stream URLs (formats are ciphered)");
+        bail!("{}: no direct stream URLs", client.name);
     }
-    let info = VideoInfo {
+    Ok(VideoInfo {
         id: video_id.to_string(),
         title: s("title").unwrap_or_default(),
         channel: s("author"),
@@ -260,7 +292,46 @@ fn resolve_uncached(video_id: &str) -> Result<Fast> {
         webpage_url: Some(format!("https://www.youtube.com/watch?v={video_id}")),
         formats,
         ..Default::default()
+    })
+}
+
+/// Ask the Android VR and iPhone clients at the same time; use whichever yields playable
+/// streams (Android VR preferred for regular videos, iPhone for livestreams), then fall
+/// back to the web client.
+fn resolve_uncached(video_id: &str) -> Result<Fast> {
+    let t0 = Instant::now();
+    let (a_id, i_id) = (video_id.to_string(), video_id.to_string());
+    let ios = std::thread::spawn(move || player(IOS, &i_id).and_then(|v| build(IOS, &i_id, &v)));
+    let android = player(ANDROID_VR, &a_id).and_then(|v| build(ANDROID_VR, &a_id, &v));
+    let mut errors = vec![];
+    let info = match android {
+        Ok(info) if !info.live() => Some(info),
+        other => {
+            if let Err(e) = &other {
+                errors.push(e.to_string());
+            }
+            match ios.join().unwrap_or_else(|_| Err(anyhow!("IOS: thread failed"))) {
+                Ok(i) => Some(i),
+                Err(e) => {
+                    errors.push(e.to_string());
+                    match other {
+                        Ok(i) => Some(i),
+                        Err(_) => match player(WEB, video_id).and_then(|v| build(WEB, video_id, &v)) {
+                            Ok(i) => Some(i),
+                            Err(e) => {
+                                errors.push(e.to_string());
+                                None
+                            }
+                        },
+                    }
+                }
+            }
+        }
     };
+    let Some(info) = info else { bail!("{}", errors.join("; ")) };
+    if !errors.is_empty() {
+        log::info!("fast path for {video_id} used a fallback client ({})", errors.join("; "));
+    }
     cache().lock().unwrap().insert(video_id.to_string(), (Instant::now(), info.clone()));
     Ok(Fast { info, took: t0.elapsed() })
 }

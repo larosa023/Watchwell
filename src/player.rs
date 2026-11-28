@@ -442,7 +442,9 @@ impl Player {
         self.backup = None;
         let with_td = |ex: extract::Extracted| {
             // For live HLS, read the segment duration so "seconds behind live" maps to segments.
-            let td = if ex.info.live() { ex.info.select(None, 1080).ok().and_then(|s| target_duration(&s.video.url)) } else { None };
+            // Don't spend a round trip reading the segment length before starting: YouTube
+            // live segments are normally 5 s (2 s or 1 s for low-latency streams).
+            let td: Option<f64> = None;
             (ex, td)
         };
         if self.racing {
