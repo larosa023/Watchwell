@@ -352,9 +352,17 @@ impl WatchwellApp {
                 if let Some(rel) = self.upd.available.clone() {
                     ui.label(RichText::new(format!("Version {} is available", rel.version)).size(17.0).strong());
                     ui.label(RichText::new(format!("You have {}. Download size {:.1} MB.", crate::updater::current_version(), rel.size as f64 / 1e6)).color(pal.muted));
-                    if !rel.notes.is_empty() {
+                    // GitHub's notes are markdown; show them as plain text without the changelog link.
+                    let notes: String = rel
+                        .notes
+                        .lines()
+                        .filter(|l| !l.contains("Full Changelog") && !l.trim().is_empty())
+                        .map(|l| l.replace("**", "").trim_start_matches(['#', '*', '-', ' ']).to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !notes.is_empty() {
                         egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                            ui.label(&rel.notes);
+                            ui.label(notes);
                         });
                     }
                     ui.label(
