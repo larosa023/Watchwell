@@ -677,6 +677,29 @@ impl Player {
     fn played_secs_inner(&self) -> f64 {
         self.play_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0)
     }
+    /// What the player is waiting on right now, with seconds since the click.
+    pub fn load_stage(&self) -> Option<(String, f64)> {
+        let t = self.requested_at?.elapsed().as_secs_f64();
+        match self.status {
+            Status::Resolving => Some((if self.fast_failed { "Finding the stream (backup method)".into() } else { "Finding the stream".into() }, t)),
+            Status::Buffering if !self.first_frame => Some((format!("Loading video{}", match self.source {
+                "fast" => "",
+                "yt-dlp" => " (backup method)",
+                _ => "",
+            }), t)),
+            _ => None,
+        }
+    }
+
+    /// Seconds from click to first frame for the current video.
+    pub fn startup_secs(&self) -> Option<f64> {
+        self.stats.first_frame_ms.map(|m| m as f64 / 1000.0)
+    }
+
+    pub fn played_secs_opt(&self) -> Option<f64> {
+        self.play_started.map(|t| t.elapsed().as_secs_f64())
+    }
+
     pub fn played_secs(&self) -> f64 {
         self.play_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0)
     }

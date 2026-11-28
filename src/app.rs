@@ -136,6 +136,8 @@ impl WatchwellApp {
         theme::apply(&cc.egui_ctx, settings.theme, settings.accent);
         egui_extras::install_image_loaders(&cc.egui_ctx);
         theme::install_fonts(&cc.egui_ctx);
+        // A mouse-wheel notch should move about as far as it does in a browser.
+        cc.egui_ctx.options_mut(|o| o.input_options.line_scroll_speed = 100.0);
         let player = Player::new(cc, &settings.playback).map_err(|e| format!("{e:#}"));
         let account = crate::account::Account::new(&cc.egui_ctx, &settings.google);
         if let Ok(p) = &player {
@@ -641,12 +643,7 @@ impl WatchwellApp {
                 });
                 return;
             }
-            Status::Resolving => {
-                let r = Rect::from_center_size(rect.center(), Vec2::splat(56.0));
-                crate::theme::place(ui, UiBuilder::new().max_rect(r), |ui| {
-                    ui.add(egui::Spinner::new().size(48.0).color(Color32::WHITE));
-                });
-            }
+            Status::Resolving => loading_spinner(ui, rect, player.load_stage()),
             Status::Error(e) => {
                 let mut retry = false;
                 center_card(ui, rect, |ui| {
@@ -668,13 +665,7 @@ impl WatchwellApp {
                 }
                 return;
             }
-            Status::Buffering => {
-                let c = rect.center();
-                let r = Rect::from_center_size(c, Vec2::splat(56.0));
-                crate::theme::place(ui, UiBuilder::new().max_rect(r), |ui| {
-                    ui.add(egui::Spinner::new().size(48.0).color(Color32::WHITE));
-                });
-            }
+            Status::Buffering => loading_spinner(ui, rect, player.load_stage()),
             _ => {}
         }
 
@@ -712,6 +703,16 @@ impl WatchwellApp {
 
         if self.settings.show_stats {
             stats_overlay(ui, rect, player, &pal);
+        } else if let (Some(secs), Some(since)) = (player.startup_secs(), player.played_secs_opt()) {
+            // Brief "started in" note so slow starts are visible without opening the stats.
+            if since < 3.0 {
+                let txt = format!("Started in {secs:.1} s{}", if player.source == "yt-dlp" { " (backup method)" } else { "" });
+                let g = ui.painter().layout_no_wrap(txt, FontId::proportional(12.5), Color32::WHITE);
+                let r = Rect::from_min_size(rect.left_top() + Vec2::new(14.0, 14.0), g.size() + Vec2::new(16.0, 10.0));
+                ui.painter().rect_filled(r, CornerRadius::same(8), Color32::from_black_alpha(170));
+                ui.painter().galley(r.min + Vec2::new(8.0, 5.0), g, Color32::WHITE);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            }
         }
 
         let idle = self.last_pointer_move.elapsed().as_secs_f32() > 2.5;
@@ -1089,6 +1090,26 @@ fn hwdec_label(h: &str) -> &'static str {
         "nvdec" => "NVDEC (NVIDIA)",
         "no" => "Off (software)",
         _ => "Custom",
+    }
+}
+
+fn loading_spinner(ui: &mut egui::Ui, rect: Rect, stage: Option<(String, f64)>) {
+    let r = Rect::from_center_size(rect.center(), Vec2::splat(56.0));
+    crate::theme::place(ui, UiBuilder::new().max_rect(r), |ui| {
+        ui.add(egui::Spinner::new().size(48.0).color(Color32::WHITE));
+    });
+    if let Some((label, t)) = stage {
+        // Only narrate once it's taking a moment.
+        if t > 1.5 {
+            ui.painter().text(
+                rect.center() + Vec2::new(0.0, 46.0),
+                Align2::CENTER_TOP,
+                format!("{label}… {t:.0} s"),
+                FontId::proportional(13.0),
+                Color32::from_white_alpha(210),
+            );
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
 }
 
