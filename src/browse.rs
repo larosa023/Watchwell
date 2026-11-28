@@ -440,14 +440,59 @@ impl Suggest {
 }
 
 pub fn fetch_suggestions(q: &str) -> Vec<String> {
-    let url = format!(
-        "https://suggestqueries-clients6.youtube.com/complete/search?client=firefox&ds=yt&hl=en&q={}",
-        crate::net::urlencode(q)
-    );
-    crate::net::get_text(&url)
-        .ok()
-        .and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get(1).and_then(|a| a.as_array()).cloned())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(8).collect())
+    let q = crate::net::urlencode(q);
+    for url in [
+        format!("https://suggestqueries-clients6.youtube.com/complete/search?client=youtube&ds=yt&hl=en&gl=us&q={q}"),
+        format!("https://suggestqueries.google.com/complete/search?client=youtube&ds=yt&hl=en&gl=us&q={q}"),
+        format!("https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&hl=en&q={q}"),
+    ] {
+        match suggest_raw(&url) {
+            Ok(body) => {
+                let items = parse_suggestions(&body);
+                if !items.is_empty() {
+                    return items;
+                }
+                log::warn!("suggest: no items from {url}: {}", body.chars().take(160).collect::<String>());
+            }
+            Err(e) => log::warn!("suggest: {url}: {e}"),
+        }
+    }
+    Vec::new()
+}
+
+fn suggest_raw(url: &str) -> anyhow::Result<String> {
+    crate::net::text(
+        crate::net::agent()
+            .get(url)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .call()?,
+    )
+}
+
+/// Accepts plain JSON (`["q",["a","b"]]`) or YouTube's JSONP (`window.google.ac.h(["q",[["a",0],...]])`).
+pub fn parse_suggestions(body: &str) -> Vec<String> {
+    let (Some(a), Some(b)) = (body.find('['), body.rfind(']')) else { return Vec::new() };
+    if b <= a {
+        return Vec::new();
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&body[a..=b]) else { return Vec::new() };
+    v.get(1)
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from).or_else(|| x.get(0).and_then(|y| y.as_str()).map(String::from)))
+                .take(8)
+                .collect()
+        })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod suggest_tests {
+    #[test]
+    fn parses_both_formats() {
+        assert_eq!(super::parse_suggestions(r#"["lofi",["lofi hip hop","lofi girl"]]"#), vec!["lofi hip hop", "lofi girl"]);
+        let jsonp = r#"window.google.ac.h(["lofi",[["lofi hip hop",0,[512]],["lofi girl",0,[512]]],{"k":1,"q":"x"}])"#;
+        assert_eq!(super::parse_suggestions(jsonp), vec!["lofi hip hop", "lofi girl"]);
+    }
 }

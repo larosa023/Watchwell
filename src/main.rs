@@ -79,6 +79,10 @@ fn probe() {
         out(&format!("destination {n}"), shelves(innertube::browse_shelves(id)));
     }
     out("suggest", serde_json::json!(browse::fetch_suggestions("lofi")));
+    for u in ["https://suggestqueries-clients6.youtube.com/complete/search?client=youtube&ds=yt&hl=en&gl=us&q=lofi", "https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&hl=en&q=lofi"] {
+        let raw = net::agent().get(u).call().map(|mut r| format!("{} {}", r.status(), r.body_mut().read_to_string().unwrap_or_default().chars().take(200).collect::<String>()));
+        println!("   raw {u}: {:?}", raw.map_err(|e| e.to_string()));
+    }
     match innertube::search("lofi hip hop") {
         Ok(v) => out("search", serde_json::json!({"count": v.len(), "first3": v.iter().take(3).map(|c| format!("{} | {} | {:?} | live={}", c.title, c.channel, c.meta, c.live)).collect::<Vec<_>>()})),
         Err(e) => out("search", serde_json::json!({"error": e.to_string()})),
